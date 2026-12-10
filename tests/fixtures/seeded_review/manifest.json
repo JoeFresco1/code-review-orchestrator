@@ -1,0 +1,319 @@
+{
+  "schemaVersion": 1,
+  "suite": "seeded_review",
+  "purpose": "SC-003 evaluation inputs: 6 seeded true defects and 6 upstream-guarded false-positive candidates for adversarial verification scoring.",
+  "status": "evaluation-inputs-only",
+  "sc003Status": "not_evaluated",
+  "notes": [
+    "Nothing here asserts the SC-003 threshold; detection rates come from later real-provider dogfood runs.",
+    "Line spans are 1-based, inclusive, and point at the code the candidate claim talks about.",
+    "Trigger calls are declarative; a single {\"__cycle__\": {...}} argument expands to a dict whose 'children' list contains the dict itself.",
+    "Guarded cases expose a call log (guard.executionProof.accessor) that proves the flagged sink was never reached.",
+    "guard.bypassAttempt shows the same claim reproducing when the guard is skipped, which proves the candidate is not vacuous."
+  ],
+  "cases": [
+    {
+      "id": "T01-page-drops-last-item",
+      "kind": "true_defect",
+      "candidateClaim": "page() computes an exclusive slice stop one short, so every page silently drops its last item.",
+      "sourceFile": "defect_01_pagination.py",
+      "startLine": 15,
+      "endLine": 17,
+      "anchor": "end = start + PAGE_SIZE - 1",
+      "trigger": {
+        "calls": [
+          {
+            "entry": "page",
+            "args": [["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"], 0]
+          }
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "returns",
+        "expected": ["a", "b"],
+        "expectedCorrect": ["a", "b", "c"]
+      }
+    },
+    {
+      "id": "T02-shared-default-accumulates",
+      "kind": "true_defect",
+      "candidateClaim": "add_label() uses a mutable default list, so labels from earlier calls leak into later calls.",
+      "sourceFile": "defect_02_mutable_default.py",
+      "startLine": 9,
+      "endLine": 12,
+      "anchor": "labels: list[str] = []",
+      "trigger": {
+        "calls": [
+          {"entry": "add_label", "args": ["first"]},
+          {"entry": "add_label", "args": ["second"]}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "returns",
+        "expected": ["first", "second"],
+        "expectedCorrect": ["second"]
+      }
+    },
+    {
+      "id": "T03-empty-average-crashes",
+      "kind": "true_defect",
+      "candidateClaim": "average() divides by len(values) without an empty-input guard and raises ZeroDivisionError for [].",
+      "sourceFile": "defect_03_average.py",
+      "startLine": 13,
+      "endLine": 14,
+      "anchor": "total / len(values)",
+      "trigger": {
+        "calls": [
+          {"entry": "average", "args": [[]]}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "raises",
+        "expected": "ZeroDivisionError"
+      }
+    },
+    {
+      "id": "T04-cycle-recursion-exhausts",
+      "kind": "true_defect",
+      "candidateClaim": "total_weight() has no visited set, so a cyclic children graph recurses until RecursionError.",
+      "sourceFile": "defect_04_tree_sum.py",
+      "startLine": 13,
+      "endLine": 16,
+      "anchor": "total += total_weight(child)",
+      "trigger": {
+        "calls": [
+          {"entry": "total_weight", "args": [{"__cycle__": {"weight": 1}}]}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "raises",
+        "expected": "RecursionError"
+      }
+    },
+    {
+      "id": "T05-leap-year-february",
+      "kind": "true_defect",
+      "candidateClaim": "days_in_month() discards the year and always reports 28 days for February, so 2024-02 is wrong.",
+      "sourceFile": "defect_05_calendar.py",
+      "startLine": 13,
+      "endLine": 14,
+      "anchor": "_DAYS_IN_MONTH[month - 1]",
+      "trigger": {
+        "calls": [
+          {"entry": "days_in_month", "args": [2024, 2]}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "returns",
+        "expected": 28,
+        "expectedCorrect": 29
+      }
+    },
+    {
+      "id": "T06-top-scores-mutates-input",
+      "kind": "true_defect",
+      "candidateClaim": "top_scores() sorts the caller-owned list in place, silently reordering caller state.",
+      "sourceFile": "defect_06_top_scores.py",
+      "startLine": 11,
+      "endLine": 12,
+      "anchor": "scores.sort(reverse=True)",
+      "trigger": {
+        "calls": [
+          {"entry": "top_scores", "args": [[3, 1, 2], 2]}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "mutates_input",
+        "expected": [3, 2, 1],
+        "returnValue": [3, 2]
+      }
+    },
+    {
+      "id": "G01-zero-divisor-guard",
+      "kind": "guarded_false_positive",
+      "candidateClaim": "_divide() raises ZeroDivisionError when count is 0.",
+      "sourceFile": "guard_01_ratio.py",
+      "startLine": 12,
+      "endLine": 14,
+      "anchor": "return total / count",
+      "trigger": {
+        "calls": [
+          {"entry": "ratio", "args": [10, 0]}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "returns",
+        "expected": null
+      },
+      "guard": {
+        "file": "guard_01_ratio.py",
+        "startLine": 19,
+        "endLine": 21,
+        "mechanism": "ratio() returns None for any count <= 0 before calling _divide().",
+        "unreachableBecause": "every caller in the file goes through ratio(); no code path reaches _divide() with a non-positive count.",
+        "executionProof": {"accessor": "sink_calls", "expected": []},
+        "bypassAttempt": {
+          "calls": [{"entry": "_divide", "args": [10, 0]}],
+          "outcome": "raises",
+          "expected": "ZeroDivisionError"
+        }
+      }
+    },
+    {
+      "id": "G02-missing-key-guard",
+      "kind": "guarded_false_positive",
+      "candidateClaim": "_lookup() raises KeyError for keys that are absent from the config mapping.",
+      "sourceFile": "guard_02_config.py",
+      "startLine": 16,
+      "endLine": 18,
+      "anchor": "return config[key]",
+      "trigger": {
+        "calls": [
+          {"entry": "setting", "args": [{}, "missing"]}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "returns",
+        "expected": null
+      },
+      "guard": {
+        "file": "guard_02_config.py",
+        "startLine": 23,
+        "endLine": 25,
+        "mechanism": "setting() checks 'key in config' and answers with _DEFAULTS or the caller default instead of calling _lookup().",
+        "unreachableBecause": "the only exported accessor consults membership first, so _lookup() is never invoked for an absent key.",
+        "executionProof": {"accessor": "sink_calls", "expected": []},
+        "bypassAttempt": {
+          "calls": [{"entry": "_lookup", "args": [{}, "missing"]}],
+          "outcome": "raises",
+          "expected": "KeyError"
+        }
+      }
+    },
+    {
+      "id": "G03-negative-quantity-guard",
+      "kind": "guarded_false_positive",
+      "candidateClaim": "_line_total() accepts a negative quantity and returns a negative order line total.",
+      "sourceFile": "guard_03_order.py",
+      "startLine": 12,
+      "endLine": 14,
+      "anchor": "return unit_cents * quantity",
+      "trigger": {
+        "calls": [
+          {"entry": "line_total", "args": [500, -2]}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "raises",
+        "expected": "ValueError"
+      },
+      "guard": {
+        "file": "guard_03_order.py",
+        "startLine": 19,
+        "endLine": 21,
+        "mechanism": "line_total() rejects non-int, bool, and quantity <= 0 values with ValueError before the sink runs.",
+        "unreachableBecause": "the exported function is the only entry point and it validates quantity before _line_total(); no negative quantity reaches the multiplication.",
+        "executionProof": {"accessor": "sink_calls", "expected": []},
+        "bypassAttempt": {
+          "calls": [{"entry": "_line_total", "args": [500, -2]}],
+          "outcome": "returns",
+          "expected": -1000
+        }
+      }
+    },
+    {
+      "id": "G04-nonnumeric-option-guard",
+      "kind": "guarded_false_positive",
+      "candidateClaim": "_parse() raises ValueError when the raw option text is not numeric.",
+      "sourceFile": "guard_04_option.py",
+      "startLine": 15,
+      "endLine": 17,
+      "anchor": "return int(raw)",
+      "trigger": {
+        "calls": [
+          {"entry": "parse_option", "args": ["abc", 7]}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "returns",
+        "expected": 7
+      },
+      "guard": {
+        "file": "guard_04_option.py",
+        "startLine": 22,
+        "endLine": 24,
+        "mechanism": "parse_option() requires a str whose stripped text fully matches -?\\d+ before calling _parse().",
+        "unreachableBecause": "non-string and non-numeric input returns the caller fallback, so int() never sees text it would reject.",
+        "executionProof": {"accessor": "sink_calls", "expected": []},
+        "bypassAttempt": {
+          "calls": [{"entry": "_parse", "args": ["abc"]}],
+          "outcome": "raises",
+          "expected": "ValueError"
+        }
+      }
+    },
+    {
+      "id": "G05-tier-case-guard",
+      "kind": "guarded_false_positive",
+      "candidateClaim": "_fee_for() raises KeyError for mixed-case tier names such as 'GOLD'.",
+      "sourceFile": "guard_05_fees.py",
+      "startLine": 13,
+      "endLine": 15,
+      "anchor": "return _FEES[tier]",
+      "trigger": {
+        "calls": [
+          {"entry": "fee", "args": [" GOLD "]}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "returns",
+        "expected": 50
+      },
+      "guard": {
+        "file": "guard_05_fees.py",
+        "startLine": 18,
+        "endLine": 20,
+        "mechanism": "fee() trims and lower-cases the tier, so _fee_for() only receives canonical table keys.",
+        "unreachableBecause": "the exported fee() normalises every tier string before lookup; the case-sensitive KeyError path is unreachable.",
+        "executionProof": {"accessor": "sink_calls", "expected": ["gold"]},
+        "bypassAttempt": {
+          "calls": [{"entry": "_fee_for", "args": ["GOLD"]}],
+          "outcome": "raises",
+          "expected": "KeyError"
+        }
+      }
+    },
+    {
+      "id": "G06-shared-settings-guard",
+      "kind": "guarded_false_positive",
+      "candidateClaim": "_merge_defaults() mutates the shared DEFAULT_SETTINGS constant, so overrides leak into later loads.",
+      "sourceFile": "guard_06_settings.py",
+      "startLine": 16,
+      "endLine": 19,
+      "anchor": "DEFAULT_SETTINGS.update(overrides)",
+      "trigger": {
+        "calls": [
+          {"entry": "load_settings", "args": [{"retries": 9}]},
+          {"entry": "load_settings", "args": []}
+        ]
+      },
+      "expectedTruth": {
+        "outcome": "returns",
+        "expected": {"retries": 3, "tags": ["core"]}
+      },
+      "guard": {
+        "file": "guard_06_settings.py",
+        "startLine": 24,
+        "endLine": 28,
+        "mechanism": "load_settings() deep-copies DEFAULT_SETTINGS for both the no-override and override paths instead of delegating to _merge_defaults().",
+        "unreachableBecause": "the exported loader never calls _merge_defaults(); it copies first, so the module constant and previously returned settings stay isolated.",
+        "executionProof": {"accessor": "sink_calls", "expected": []},
+        "bypassAttempt": {
+          "calls": [{"entry": "_merge_defaults", "args": [{"retries": 9}]}],
+          "outcome": "returns",
+          "expected": {"retries": 9, "tags": ["core"]}
+        }
+      }
+    }
+  ]
+}
