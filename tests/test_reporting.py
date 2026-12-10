@@ -275,6 +275,72 @@ def test_blank_coverage_note_is_rejected() -> None:
         CoverageGap("check_unavailable", " ")
 
 
+def test_string_affected_slices_is_rejected_but_lists_are_normalised() -> None:
+    with pytest.raises(ValueError, match="not a string"):
+        CoverageGap("manifest_uncertainty", "detail", "slice-01")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not a string"):
+        render_summary(
+            _report(),
+            [
+                {
+                    "kind": "manifest_uncertainty",
+                    "detail": "detail",
+                    "affectedSlices": "slice-01",
+                }
+            ],
+        )
+
+    gap = CoverageGap(
+        "manifest_uncertainty",
+        "detail",
+        ["slice-01", "slice-02"],  # type: ignore[arg-type]
+    )
+    assert gap.affectedSlices == ("slice-01", "slice-02")
+
+
+@pytest.mark.parametrize("path", ["src/a`b.py", "src/a``b.py"])
+def test_backtick_in_location_is_rendered_exactly_not_rewritten(path: str) -> None:
+    blocker = _finding("fnd-1", "ship_blocker", file_path=path)
+    summary = render_summary(_report(ship_blockers=[blocker]))
+
+    location_line = next(line for line in summary.splitlines() if "**Location:**" in line)
+    longest_run = 0
+    current_run = 0
+    for character in path:
+        if character == "`":
+            current_run += 1
+            longest_run = max(longest_run, current_run)
+        else:
+            current_run = 0
+    fence = "`" * (longest_run + 1)
+    assert location_line == f"- **Location:** {fence}{path}:10-12{fence}"
+    assert "src/a'b.py" not in summary
+
+
+def test_unencodable_surrogate_fails_before_any_artifact_is_published(tmp_path: Path) -> None:
+    bad = _report().model_copy(update={"summary": "ok\ud800bad"})
+    bad_finding = _finding("fnd-1", "ship_blocker").model_copy(
+        update={"evidence": "bad\ud800evidence"}
+    )
+    with pytest.raises(ReportValidationError, match="UTF-8"):
+        render_json(bad)
+    with pytest.raises(ReportValidationError, match="UTF-8"):
+        render_summary(bad)
+    with pytest.raises(ReportValidationError, match="UTF-8"):
+        render_summary(_report(ship_blockers=[bad_finding]))
+    with pytest.raises(ReportValidationError, match="UTF-8"):
+        render_summary(_report(), ["bad\ud800coverage"])
+
+    repo = _repo(tmp_path)
+    parent = tmp_path / "reviews"
+    parent.mkdir()
+    output = parent / "run"
+    with pytest.raises(ReportValidationError, match="UTF-8"):
+        write_report_artifacts(bad, [], output, repo)
+    assert not output.exists()
+    assert list(parent.iterdir()) == []
+
+
 def _constructed_invalid_report() -> ReviewReport:
     blocker = _finding("fnd-1", "ship_blocker")
     return ReviewReport.model_construct(

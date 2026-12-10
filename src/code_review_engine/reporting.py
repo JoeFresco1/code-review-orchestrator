@@ -120,6 +120,21 @@ class ArtifactPublishError(ReportingError, OSError):
     """Artifacts could not be staged or the final directory could not be created."""
 
 
+def _normalise_affected_slices(value: object) -> tuple[str, ...]:
+    """Validate slice ids without treating a bare string as a sequence."""
+
+    if isinstance(value, (str, bytes, bytearray)):
+        raise ValueError("affectedSlices must be a sequence of strings, not a string")
+    if isinstance(value, Mapping):
+        raise ValueError("affectedSlices must be a sequence of strings, not a mapping")
+    if not isinstance(value, Iterable):
+        raise ValueError("affectedSlices must be an iterable of strings")
+    slices = tuple(value)
+    if any(not isinstance(slice_id, str) or not slice_id.strip() for slice_id in slices):
+        raise ValueError("affectedSlices entries must be non-empty strings")
+    return slices
+
+
 @dataclass(frozen=True, slots=True)
 class CoverageGap:
     """One explicit coverage gap rendered into the Markdown summary.
@@ -141,13 +156,11 @@ class CoverageGap:
             )
         if not isinstance(self.detail, str) or not self.detail.strip():
             raise ValueError("coverage gap detail must be a non-empty string")
-        if not isinstance(self.affectedSlices, tuple):
-            object.__setattr__(self, "affectedSlices", tuple(self.affectedSlices))
-        if any(
-            not isinstance(slice_id, str) or not slice_id.strip()
-            for slice_id in self.affectedSlices
-        ):
-            raise ValueError("affectedSlices entries must be non-empty strings")
+        object.__setattr__(
+            self,
+            "affectedSlices",
+            _normalise_affected_slices(self.affectedSlices),
+        )
 
     @property
     def affected_slices(self) -> tuple[str, ...]:
@@ -199,9 +212,11 @@ def _validated_report(report: ReviewReport) -> ReviewReport:
             f"expected a validated ReviewReport, got {type(report).__name__}"
         )
     try:
-        return ReviewReport.model_validate(report.to_contract_dict())
+        validated = ReviewReport.model_validate(report.to_contract_dict())
     except (AttributeError, ValidationError, TypeError, ValueError) as exc:
         raise ReportValidationError(f"report is not contract-valid: {exc}") from exc
+    _validate_utf8_strings(validated.to_contract_dict(), "report")
+    return validated
 
 
 def _validate_payload(payload: str) -> ReviewReport:
@@ -236,6 +251,30 @@ def _validate_payload(payload: str) -> ReviewReport:
     return validated
 
 
+def _encode_utf8(text: str, label: str) -> bytes:
+    """Encode artifact text, rejecting surrogate code points before publication."""
+
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ReportValidationError(
+            f"{label} contains text that cannot be encoded as UTF-8: {exc}"
+        ) from exc
+
+
+def _validate_utf8_strings(value: object, label: str) -> None:
+    """Reject surrogates anywhere in report data, even in unreported fields."""
+
+    if isinstance(value, str):
+        _encode_utf8(value, label)
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            _validate_utf8_strings(item, label)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_utf8_strings(item, label)
+
+
 def _serialize_report(report: ReviewReport) -> str:
     """Serialize the exact contract fields, omitting absent optional fields."""
 
@@ -244,14 +283,33 @@ def _serialize_report(report: ReviewReport) -> str:
         payload = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     except (TypeError, ValueError) as exc:
         raise ReportValidationError(f"report cannot be serialized as JSON: {exc}") from exc
+    _encode_utf8(payload, "report JSON")
     _validate_payload(payload)
     return payload
 
 
 def _inline(value: str) -> str:
-    """Keep a contract string on one Markdown line without changing its content."""
+    """Keep a contract string on one Markdown line without altering punctuation."""
 
-    return " ".join(value.splitlines()).replace("`", "'")
+    return " ".join(value.splitlines())
+
+
+def _code(value: str) -> str:
+    """Render a code span whose delimiter survives backticks in ``value``."""
+
+    longest_run = 0
+    current_run = 0
+    for character in value:
+        if character == "`":
+            current_run += 1
+            longest_run = max(longest_run, current_run)
+        else:
+            current_run = 0
+    fence = "`" * (longest_run + 1)
+    padded = value.startswith(("`", " ")) or value.endswith(("`", " "))
+    if padded:
+        return f"{fence} {value} {fence}"
+    return f"{fence}{value}{fence}"
 
 
 def _bullet(label: str, value: str) -> list[str]:
@@ -268,10 +326,10 @@ def _finding_block(finding: FinalFinding) -> list[str]:
     lines = [
         f"### {_inline(finding.title)}",
         "",
-        f"- **Id:** `{_inline(finding.id)}`",
-        f"- **Severity:** `{finding.severity}`",
-        f"- **Dimension:** `{finding.dimension}`",
-        f"- **Location:** `{_inline(location.filePath)}:{location.startLine}-{location.endLine}`",
+        f"- **Id:** {_code(finding.id)}",
+        f"- **Severity:** {_code(finding.severity)}",
+        f"- **Dimension:** {_code(finding.dimension)}",
+        f"- **Location:** {_code(f'{location.filePath}:{location.startLine}-{location.endLine}')}",
     ]
     lines.extend(_bullet("Failure scenario", finding.failureScenario))
     lines.extend(_bullet("Evidence", finding.evidence))
@@ -308,11 +366,7 @@ def _normalise_coverage(
             affected = note.get("affectedSlices", note.get("affected_slices", ()))
             if not isinstance(kind, str) or not isinstance(mapping_detail, str):
                 raise ValueError("coverage mappings require string 'kind' and 'detail'")
-            if isinstance(affected, str):
-                affected = (affected,)
-            if not isinstance(affected, Sequence):
-                raise ValueError("coverage mapping 'affectedSlices' must be a sequence")
-            slices = tuple(str(item) for item in affected)
+            slices = _normalise_affected_slices(affected)
             normalised.append(CoverageGap(kind=kind, detail=mapping_detail, affectedSlices=slices))
             continue
         raise ValueError(f"unsupported coverage note type: {type(note).__name__}")
@@ -325,21 +379,21 @@ def _render_summary(report: ReviewReport, coverage: Sequence[CoverageGap | str])
         "",
         "## Run identity",
         "",
-        f"- **Run id:** `{_inline(report.runId)}`",
-        f"- **Mode:** `{report.mode}`",
-        f"- **Criticality tier:** `{report.criticalityTier}`",
+        f"- **Run id:** {_code(report.runId)}",
+        f"- **Mode:** {_code(report.mode)}",
+        f"- **Criticality tier:** {_code(report.criticalityTier)}",
     ]
     if report.baseCommitSha is None:
         lines.append("- **Base commit:** not applicable (`cold_repo`)")
     else:
-        lines.append(f"- **Base commit:** `{_inline(report.baseCommitSha)}`")
-    lines.append(f"- **Head commit:** `{_inline(report.headCommitSha)}`")
+        lines.append(f"- **Base commit:** {_code(report.baseCommitSha)}")
+    lines.append(f"- **Head commit:** {_code(report.headCommitSha)}")
     lines.extend(
         [
             "",
             "## Verdict",
             "",
-            f"- **Verdict:** `{report.verdict}`",
+            f"- **Verdict:** {_code(report.verdict)}",
             f"- **Ship blockers:** {len(report.shipBlockers)}",
             "",
             "## Counts",
@@ -354,7 +408,7 @@ def _render_summary(report: ReviewReport, coverage: Sequence[CoverageGap | str])
         ]
     )
     if report.activatedLenses:
-        lines.extend(f"- `{lens}`" for lens in report.activatedLenses)
+        lines.extend(f"- {_code(lens)}" for lens in report.activatedLenses)
     else:
         lines.append("None")
     lines.extend(["", "## Findings", ""])
@@ -380,7 +434,7 @@ def _render_summary(report: ReviewReport, coverage: Sequence[CoverageGap | str])
             if isinstance(gap, CoverageGap):
                 lines.append(f"- **{gap.kind}:** {_inline(gap.detail)}")
                 if gap.affectedSlices:
-                    slices = ", ".join(f"`{_inline(item)}`" for item in gap.affectedSlices)
+                    slices = ", ".join(_code(item) for item in gap.affectedSlices)
                     lines.append(f"  - Affected slices: {slices}")
             else:
                 rendered = gap.splitlines() or [gap]
@@ -388,7 +442,9 @@ def _render_summary(report: ReviewReport, coverage: Sequence[CoverageGap | str])
                 lines.append(f"- {first}")
                 lines.extend(f"  {line}" if line else "  " for line in rest)
     lines.append("")
-    return "\n".join(lines)
+    summary = "\n".join(lines)
+    _encode_utf8(summary, "Markdown summary")
+    return summary
 
 
 def render_json(report: ReviewReport) -> str:
@@ -627,6 +683,8 @@ def write_report_artifacts(
 
     payload = _serialize_report(validated)
     summary = _render_summary(validated, coverage)
+    payload_bytes = _encode_utf8(payload, "report JSON")
+    summary_bytes = _encode_utf8(summary, "Markdown summary")
 
     temp_path: Path | None = None
     try:
@@ -640,8 +698,8 @@ def write_report_artifacts(
 
         staged_report = temp_path / REPORT_FILENAME
         staged_summary = temp_path / SUMMARY_FILENAME
-        _write_new_file(staged_report, payload.encode("utf-8"))
-        _write_new_file(staged_summary, summary.encode("utf-8"))
+        _write_new_file(staged_report, payload_bytes)
+        _write_new_file(staged_summary, summary_bytes)
         _validate_staged_json(staged_report, payload)
 
         if destination.exists() or destination.is_symlink():
