@@ -1,29 +1,31 @@
 # Handoff: Code Review Graph Orchestrator (`code-review-engine`)
 
 ## 1. Objective
-Build a strictly **read-only, evidence-verified Code Review Engine** capable of auditing both incremental branch diffs (`base..head`) and cold full-repository audits across all 16 engineering quality dimensions—without collapsing into noisy style nitpicks, empty-hands hallucinations, or conflicting recommendations.
+Build a strictly **read-only, evidence-verified Code Review Engine** capable of auditing both incremental branch diffs (`base..head`) and cold full-repository audits across all 17 engineering quality dimensions—without collapsing into noisy style nitpicks, empty-hands hallucinations, or conflicting recommendations.
 
 ### Core Design Thesis
 1. **100% Read-Only & Purely Analytical:** The Code Review engine NEVER modifies repository files, creates branches, or runs its own repair loop. Its sole output is a strictly typed `review-report.json` (plus a human-readable Markdown summary). When fixes are desired, the outer meta-orchestrator pipes `review-report.json` directly into **Spec-to-Build's Tier 1 Fixer** on an isolated branch.
 2. **Unified `ReviewSlice` Core:** Diff/PR reviews and Cold Full-Repo Audits share 100% of the investigation, disprover, and arbitration pipeline. They differ only in Step 1 (how the codebase is partitioned into bounded `ReviewSlice` units).
-3. **Risk-Gated Activation (No Blind 16-Agent Fan-Out):** Deterministic surface profiling + lightweight triage wakes only the specialist lenses relevant to what was actually touched.
+3. **Risk-Gated Activation (No Blind Specialist Fan-Out):** Deterministic surface profiling + lightweight triage wakes only the specialist lenses relevant to what was actually touched.
 4. **Adversarial Disprover Gate:** Every candidate finding must survive a skeptical verifier with read-only repo tools before reaching the final report.
-5. **Staff-Engineer Tradeoff Arbitrator:** Resolves head-on tensions across the 16 review areas (e.g., *Simplicity* vs. *Observability* / *Resilience*, or *Zero-Downtime Migrations* vs. *Readability*) using `AGENTS.md` and the repo's maturity tier.
+5. **Staff-Engineer Tradeoff Arbitrator:** Resolves head-on tensions across the 17 review areas (e.g., *Simplicity* vs. *Observability* / *Resilience*, or *Zero-Downtime Migrations* vs. *Readability*) using `AGENTS.md` and the repo's maturity tier.
 
 ---
 
-## 2. The 16 Review Dimensions (Grouped into 6 Context-Aligned Lenses)
+## 2. The 17 Review Dimensions (Grouped into 6 Context-Aligned Lenses)
 
-Instead of 16 fragmented micro-agents, lenses are grouped by the **context slice** they require:
+Instead of 17 fragmented micro-agents, lenses are grouped by the **context slice** they require:
 
-| Specialist Lens | Covered Dimensions (from the 16) | Required Context Slice |
+| Specialist Lens | Covered Dimensions (from the 17) | Required Context Slice |
 | :--- | :--- | :--- |
 | **1. Correctness & Domain Fit** | Business logic & requirements; Edge cases & boundary conditions; Modularity & design fit; Simplicity | Linked `spec.md` / PR intent, callers & callees, core domain types |
 | **2. Security & Trust Boundaries** | Auth & authorization; Input validation & injection defense; Secrets & data privacy | Route tables, auth middleware chain, tenant/role model, query builders |
 | **3. Reliability & Resource Safety** | Error handling & resilience; Performance & resource management | External I/O, queues/workers, retry/timeout helpers, DB query plans/loops |
-| **4. Data & Schema Evolution** | Zero-downtime migrations; Data integrity & invariants | DB schema, ORM models, migration files, mixed-version deploy assumptions |
+| **4. Data & Schema Evolution** | Zero-downtime migrations; Data integrity & invariants | DB schema, ORM models, application invariant enforcement, migration files, mixed-version deploy assumptions |
 | **5. Operational & Rollout Readiness** | Observability; Safe rollout controls; Configuration & environment parity | Feature flags, `.env.example`, Docker/CI/Terraform manifests, logging/metrics |
 | **6. Verification & Maintainability** | Test quality & failure-path coverage; Readability & naming; Documentation & runbooks | Diffed test suites, assertion quality, `AGENTS.md`, runbooks/READMEs |
+
+The `data_migrations` lens covers `data_integrity` for broken application or persistent-data invariants and `zero_downtime_migrations` for unsafe schema transitions. Surface profiling must activate this lens for data invariant changes even when no migration changes. Test changes activate both `correctness_domain` and `verification_maintainability`.
 
 ---
 
@@ -95,4 +97,4 @@ flowchart TD
 - Diff mode runs end-to-end on a feature branch, activating only relevant lenses based on changed surfaces.
 - Seeded false positives (e.g., validation handled upstream in middleware) are caught and dropped by the Adversarial Disprover.
 - Conflicting recommendations between *Simplicity* and *Observability/Resilience* are cleanly resolved by the Arbitrator rather than emitted as contradictory blockers.
-- `review-report.json` validates against Zod schemas and plugs directly into Spec-to-Build's Tier 1 Fixer without Code Review ever mutating git state.
+- `review-report.json` validates against strict runtime schemas and plugs directly into Spec-to-Build's Tier 1 Fixer without Code Review ever mutating git state.

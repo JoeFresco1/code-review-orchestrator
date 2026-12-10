@@ -9,6 +9,8 @@ A read-only, evidence-verified code review engine for branch diffs and cold full
 - [Engineering guardrails](docs/engineering/guardrails.md)
 - [Spec Kit constitution](.specify/memory/constitution.md)
 
+The implementation language is Python.
+
 ## Development setup
 
 - Spec Kit is initialized for Codex. Start feature work with `/speckit-specify`, then `/speckit-plan`, `/speckit-tasks`, and `/speckit-implement`.
@@ -17,4 +19,4 @@ A read-only, evidence-verified code review engine for branch diffs and cold full
 
 ## Scope
 
-The review engine is strictly read-only. Any code fixes belong to the external Spec-to-Build workflow or a human developer. This repository currently contains the architecture and project tooling; application implementation has not started.
+The review engine is strictly read-only. Any code fixes belong to the external Spec-to-Build workflow or a human developer. Implementation is in progress: the repository contains contract schemas and deterministic lens routing. The complete review pipeline is not yet available.

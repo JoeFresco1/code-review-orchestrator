@@ -4,8 +4,8 @@ Read [the architecture](../architecture/code-review-engine.md) and [review contr
 
 ## 1. Architectural Non-Negotiables
 - **Strictly Read-Only Engine:** The Code Review engine MUST NEVER write, patch, format, or delete repository files, nor create or switch git branches. All code mutations belong exclusively to Spec-to-Build or human developers.
-- **Pure TypeScript Control Plane:** Slicing, deterministic tool execution, surface manifest generation, parallel worker scheduling, timeouts, retries, and schema validation MUST be deterministic TypeScript code.
-- **No Unbounded 16-Agent Fan-Out:** Never invoke all specialist lenses blindly on every review. Always route through the `SurfaceManifest` and Triage Router first.
+- **Pure Python Control Plane:** Slicing, deterministic tool execution, surface manifest generation, parallel worker scheduling, timeouts, retries, and schema validation MUST be deterministic Python code.
+- **No Unbounded Specialist Fan-Out:** Never invoke all specialist lenses blindly on every review. Always route through the `SurfaceManifest` and Triage Router first.
 - **Never Offload Deterministic Checks to LLMs:** Formatting, lint rules, type errors, hardcoded regex secrets, and basic SAST patterns must come from deterministic CLI tools, not LLM speculation.
 - **No Style Nits by Default:** Unless explicitly enabled in run config, style/formatting preferences must never be emitted as `ship_blocker` or `follow_up` findings.
 
@@ -23,6 +23,6 @@ Read [the architecture](../architecture/code-review-engine.md) and [review contr
 - **Single Coherent Voice:** When two lenses propose conflicting changes on the same code region, the Arbitrator must merge or choose one recommendation and explain the tradeoff.
 
 ## 4. Coding & Testing Standards
-- Validate all LLM outputs with strict Zod schemas; retry malformed JSON at most once before failing the worker cleanly.
+- Validate all LLM outputs with strict runtime schemas; retry malformed JSON at most once before failing the worker cleanly.
 - Enforce wall-clock timeouts and max tool-call budgets on every Specialist and Disprover agent so an investigative loop cannot hang.
 - Write unit tests with mocked repo fixtures covering: Surface Manifest routing, Disprover false-positive rejection, Arbitrator conflict resolution, and `review-report.json` schema compliance.

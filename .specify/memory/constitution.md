@@ -20,7 +20,7 @@
 ## Development workflow
 
 - Use Spec Kit to specify and plan implementation features before coding.
-- Keep slicing, routing, scheduling, validation, and deterministic tool execution in the TypeScript control plane as defined in the architecture.
+- Keep slicing, routing, scheduling, validation, and deterministic tool execution in the Python control plane as defined in the architecture.
 - Add focused tests for routing, false-positive rejection, arbitration, and report schema compliance as those components are implemented.
 - Update the architecture, contracts, and this constitution when an approved design decision changes them.
 
