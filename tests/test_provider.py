@@ -127,6 +127,9 @@ def test_request_shape_includes_auth_messages_schema_and_tools() -> None:
     assert request.headers["authorization"] == f"Bearer {API_KEY}"
     assert request.headers["content-type"] == "application/json"
     assert request.headers["accept"] == "application/json"
+    assert request.headers["user-agent"].startswith("code-review-engine/")
+    assert "coding-agent" in request.headers["user-agent"]
+    assert "x-opencode-session" not in request.headers
 
     payload = json.loads(request.content)
     assert payload["model"] == MODEL
@@ -139,6 +142,57 @@ def test_request_shape_includes_auth_messages_schema_and_tools() -> None:
         "json_schema": {"name": "review", "strict": True, "schema": schema},
     }
     assert payload["tools"] == tools
+
+
+def test_session_header_is_stable_for_the_same_session() -> None:
+    seen: list[httpx.Request] = []
+    session_id = "session-2f91c3a4"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=completion_document(), request=request)
+
+    provider = make_provider(handler, session_id=session_id)
+
+    run(provider.complete([ChatMessage("user", "First")]))
+    run(provider.complete([ChatMessage("user", "Second")]))
+
+    assert [request.headers["x-opencode-session"] for request in seen] == [
+        session_id,
+        session_id,
+    ]
+    assert all(request.headers["authorization"] == f"Bearer {API_KEY}" for request in seen)
+    assert all(request.headers["user-agent"].startswith("code-review-engine/") for request in seen)
+    assert API_KEY not in repr(provider)
+    assert session_id not in repr(provider)
+
+
+def test_generic_provider_omits_session_header_but_keeps_product_user_agent() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=completion_document(), request=request)
+
+    provider = make_provider(handler)
+
+    run(provider.complete([ChatMessage("user", "Generic")]))
+
+    request = seen[0]
+    assert "x-opencode-session" not in request.headers
+    assert request.headers["authorization"] == f"Bearer {API_KEY}"
+    assert request.headers["user-agent"].startswith("code-review-engine/")
+    assert "coding-agent" in request.headers["user-agent"]
+
+
+def test_constructor_does_not_accept_authorization_header_override() -> None:
+    with pytest.raises(TypeError):
+        OpenAICompatibleProvider(
+            BASE_URL,
+            MODEL,
+            API_KEY,
+            headers={"Authorization": "Bearer attacker-controlled"},
+        )
 
 
 def test_valid_structured_response_is_parsed_into_typed_result() -> None:
@@ -591,6 +645,34 @@ def test_invalid_required_configuration_is_rejected(
 ) -> None:
     with pytest.raises(ProviderConfigurationError, match=message):
         OpenAICompatibleProvider(base_url, model, api_key)
+
+
+@pytest.mark.parametrize(
+    "session_id",
+    [
+        "",
+        "has space",
+        "line\nbreak",
+        "carriage\rreturn",
+        "tab\tchar",
+        "nön-ascii",
+        "\x00control",
+        "a" * 257,
+        123,
+    ],
+)
+def test_invalid_session_ids_are_rejected_without_secret_disclosure(
+    session_id: Any,
+) -> None:
+    with pytest.raises(ProviderConfigurationError, match="session_id") as info:
+        OpenAICompatibleProvider(
+            BASE_URL,
+            MODEL,
+            API_KEY,
+            session_id=session_id,
+        )
+
+    assert API_KEY not in str(info.value)
 
 
 def test_full_chat_completions_url_is_accepted_without_duplication() -> None:

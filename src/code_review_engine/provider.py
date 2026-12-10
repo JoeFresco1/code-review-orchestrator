@@ -24,9 +24,13 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 
+from . import __version__
+
 _DEFAULT_TIMEOUT_SECONDS = 30.0
 _DEFAULT_MAX_RESPONSE_BYTES = 2_000_000
+_MAX_SESSION_ID_LENGTH = 256
 _CHAT_COMPLETIONS_SUFFIX = "/chat/completions"
+_USER_AGENT = f"code-review-engine/{__version__} (coding-agent)"
 _BEARER_PATTERN = re.compile(r"(?i)\b(bearer\s+)[^\s\"',}]+")
 _USERINFO_PATTERN = re.compile(r"(?i)\b(https?://)[^/\s@]+@")
 _SECRET_FIELD_PATTERN = re.compile(
@@ -189,6 +193,9 @@ class OpenAICompatibleProvider:
         max_response_bytes: Positive cap on the decoded response body.
         transport: Optional ``httpx`` async transport, normally
             :class:`httpx.MockTransport` in tests.
+        session_id: Optional stable conversation/session identifier.  When
+            supplied it is sent as ``x-opencode-session``; it must contain only
+            printable, header-safe ASCII characters.
     """
 
     __slots__ = (
@@ -197,6 +204,7 @@ class OpenAICompatibleProvider:
         "_endpoint_url",
         "_max_response_bytes",
         "_model",
+        "_session_id",
         "_timeout_seconds",
         "_transport",
     )
@@ -210,6 +218,7 @@ class OpenAICompatibleProvider:
         timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         transport: httpx.AsyncBaseTransport | None = None,
+        session_id: str | None = None,
     ) -> None:
         self._base_url = _validate_base_url(base_url)
         self._endpoint_url = _chat_completions_url(self._base_url)
@@ -218,6 +227,7 @@ class OpenAICompatibleProvider:
         self._timeout_seconds = _validate_timeout(timeout_seconds)
         self._max_response_bytes = _validate_max_response_bytes(max_response_bytes)
         self._transport = transport
+        self._session_id = _validate_session_id(session_id)
 
     @property
     def base_url(self) -> str:
@@ -248,6 +258,11 @@ class OpenAICompatibleProvider:
     def max_response_bytes(self) -> int:
         """Maximum decoded response body size in bytes."""
         return self._max_response_bytes
+
+    @property
+    def session_id(self) -> str | None:
+        """Configured optional conversation/session identifier."""
+        return self._session_id
 
     def __repr__(self) -> str:
         base_url = _redact_secrets(self._base_url, self._api_key)
@@ -365,7 +380,10 @@ class OpenAICompatibleProvider:
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": _USER_AGENT,
         }
+        if self._session_id is not None:
+            headers["x-opencode-session"] = self._session_id
         timeout = httpx.Timeout(self._timeout_seconds)
 
         async with httpx.AsyncClient(
@@ -679,6 +697,22 @@ def _validate_api_key(value: str) -> str:
         raise ProviderConfigurationError("api_key must be a non-empty string")
     if any(ord(character) < 32 or ord(character) == 127 for character in value):
         raise ProviderConfigurationError("api_key must not contain control characters")
+    return value
+
+
+def _validate_session_id(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ProviderConfigurationError("session_id must be a string or None")
+    if not value or len(value) > _MAX_SESSION_ID_LENGTH:
+        raise ProviderConfigurationError(
+            f"session_id must be 1-{_MAX_SESSION_ID_LENGTH} characters"
+        )
+    if any(ord(character) < 33 or ord(character) > 126 for character in value):
+        raise ProviderConfigurationError(
+            "session_id must contain only printable, header-safe ASCII characters"
+        )
     return value
 
 
