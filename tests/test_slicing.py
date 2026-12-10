@@ -18,6 +18,8 @@ from code_review_engine.slicing import (
     ScopeLimits,
     SlicingResult,
     SourceReader,
+    _is_doc_path,
+    _subsystem,
     exclusion_reason,
     partition_cold,
     partition_diff,
@@ -194,6 +196,117 @@ def test_diff_attaches_caller_when_module_and_package_share_name(target: str) ->
     assert "src/pkg/__init__.py" in gaps
 
 
+@pytest.mark.parametrize("target", ["pkg/__init__.py", "pkg/sub.py"])
+def test_from_pkg_import_sub_attaches_package_and_submodule(target: str) -> None:
+    inventory = ("pkg/__init__.py", "pkg/sub.py", "app.py")
+    sources = {
+        "pkg/__init__.py": "VALUE = 1\n",
+        "pkg/sub.py": "def run():\n    return 1\n",
+        "app.py": "from pkg import sub\n\n\ndef use():\n    return sub.run()\n",
+    }
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", target)],
+        patch_reader=_patch_reader({target: _patch_text(target)}),
+        source_reader=_source_reader(sources),
+        limits=_limits(),
+    )
+
+    assert "app.py" in _slice_for(result, target).contextFiles
+    assert result.coverage_gaps == ()
+
+
+def test_src_layout_package_import_still_resolves_without_suffix_guessing() -> None:
+    inventory = ("src/pkg/__init__.py", "src/pkg/service.py", "app.py")
+    sources = {
+        "src/pkg/__init__.py": "VALUE = 1\n",
+        "src/pkg/service.py": "def run():\n    return 1\n",
+        "app.py": "import pkg.service\n\n\ndef use():\n    return pkg.service.run()\n",
+    }
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", "src/pkg/service.py")],
+        patch_reader=_patch_reader({"src/pkg/service.py": _patch_text("src/pkg/service.py")}),
+        source_reader=_source_reader(sources),
+        limits=_limits(),
+    )
+
+    assert "app.py" in _slice_for(result, "src/pkg/service.py").contextFiles
+    assert result.coverage_gaps == ()
+
+
+def test_stdlib_import_is_not_linked_to_nested_internal_file() -> None:
+    inventory = ("src/json.py", "app.py")
+    sources = {
+        "src/json.py": "def dumps(value):\n    return str(value)\n",
+        "app.py": "import json\n\n\ndef dump(value):\n    return json.dumps(value)\n",
+    }
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", "src/json.py")],
+        patch_reader=_patch_reader({"src/json.py": _patch_text("src/json.py")}),
+        source_reader=_source_reader(sources),
+        limits=_limits(),
+    )
+
+    assert _slice_for(result, "src/json.py").contextFiles == []
+    gaps = "\n".join(result.coverage_gaps)
+    assert "standard-library Python import 'json'" in gaps
+    assert "src/json.py" in gaps
+    assert "standard-library module was assumed" in gaps
+
+
+def test_third_party_import_is_not_linked_to_nested_internal_file() -> None:
+    inventory = ("src/billing/requests.py", "app.py")
+    sources = {
+        "src/billing/requests.py": "TIMEOUT = 1\n",
+        "app.py": "import requests\n\n\ndef get(url):\n    return requests.get(url)\n",
+    }
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", "src/billing/requests.py")],
+        patch_reader=_patch_reader(
+            {"src/billing/requests.py": _patch_text("src/billing/requests.py")}
+        ),
+        source_reader=_source_reader(sources),
+        limits=_limits(),
+    )
+
+    assert _slice_for(result, "src/billing/requests.py").contextFiles == []
+    gaps = "\n".join(result.coverage_gaps)
+    assert "absolute Python import 'requests'" in gaps
+    assert "src/billing/requests.py" in gaps
+    assert "third-party or unrelated" in gaps
+
+
+def test_fixture_shadow_does_not_create_a_false_edge() -> None:
+    inventory = ("src/billing/service.py", "tests/fixtures/src/billing/util.py")
+    sources = {
+        "src/billing/service.py": "from src.billing import util\n\n\ndef run():\n    return util\n",
+        "tests/fixtures/src/billing/util.py": "def helper():\n    return 1\n",
+    }
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", "src/billing/service.py")],
+        patch_reader=_patch_reader(
+            {"src/billing/service.py": _patch_text("src/billing/service.py")}
+        ),
+        source_reader=_source_reader(sources),
+        limits=_limits(),
+    )
+
+    assert _slice_for(result, "src/billing/service.py").contextFiles == []
+    gaps = "\n".join(result.coverage_gaps)
+    assert "src.billing.util" in gaps
+    assert "tests/fixtures/src/billing/util.py" in gaps
+    assert "not linked by suffix" in gaps
+
+
 def test_diff_indexes_root_init_as_a_python_caller() -> None:
     inventory = ("__init__.py", "src/app.py")
     sources = {
@@ -253,6 +366,99 @@ def test_diff_root_init_relative_import_records_a_coverage_gap() -> None:
     assert "__init__.py" in gaps
     assert "unresolved relative Python import" in gaps
     assert "escapes the repository package" in gaps
+
+
+def test_surrogateescaped_latin1_source_is_decoded_with_pep263() -> None:
+    raw = b"# coding: latin-1\nname = 'caf\xe9'\n"
+    decoded = raw.decode("utf-8", errors="surrogateescape")
+    inventory = ("src/latin.py", "app.py")
+    sources = {
+        "src/latin.py": decoded,
+        "app.py": "from src.latin import name\n",
+    }
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", "src/latin.py")],
+        patch_reader=_patch_reader({"src/latin.py": _patch_text("src/latin.py")}),
+        source_reader=_source_reader(sources),
+        limits=_limits(),
+    )
+
+    assert "app.py" in _slice_for(result, "src/latin.py").contextFiles
+    assert result.coverage_gaps == ()
+
+
+def test_undecodable_python_source_records_a_gap_instead_of_crashing() -> None:
+    raw = b"name = '\xff'\n"
+    decoded = raw.decode("utf-8", errors="surrogateescape")
+    inventory = ("src/broken.py",)
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", "src/broken.py")],
+        patch_reader=_patch_reader({"src/broken.py": _patch_text("src/broken.py")}),
+        source_reader=_source_reader({"src/broken.py": decoded}),
+        limits=_limits(),
+    )
+
+    gaps = "\n".join(result.coverage_gaps)
+    assert "src/broken.py" in gaps
+    assert "could not be decoded using its declared encoding" in gaps
+    assert result.slices[0].contextFiles == []
+
+
+def test_unrecoverable_surrogate_source_records_a_gap() -> None:
+    inventory = ("src/broken.py",)
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", "src/broken.py")],
+        patch_reader=_patch_reader({"src/broken.py": _patch_text("src/broken.py")}),
+        source_reader=_source_reader({"src/broken.py": "name = '\ud800'\n"}),
+        limits=_limits(),
+    )
+
+    gaps = "\n".join(result.coverage_gaps)
+    assert "unrecoverable surrogate escapes" in gaps
+    assert result.slices[0].contextFiles == []
+
+
+def test_utf8_bom_source_still_contributes_caller_context() -> None:
+    inventory = ("src/bom.py", "src/app.py")
+    sources = {
+        "src/bom.py": "\ufefffrom src.app import f\n",
+        "src/app.py": "def f():\n    return 1\n",
+    }
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", "src/app.py")],
+        patch_reader=_patch_reader({"src/app.py": _patch_text("src/app.py")}),
+        source_reader=_source_reader(sources),
+        limits=_limits(),
+    )
+
+    assert "src/bom.py" in _slice_for(result, "src/app.py").contextFiles
+    assert result.coverage_gaps == ()
+
+
+def test_bom_with_conflicting_non_utf8_cookie_records_a_gap() -> None:
+    raw = b"\xef\xbb\xbf# coding: latin-1\nname = '\xe9'\n"
+    decoded = raw.decode("utf-8", errors="surrogateescape")
+    inventory = ("src/bom_conflict.py",)
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", "src/bom_conflict.py")],
+        patch_reader=_patch_reader({"src/bom_conflict.py": _patch_text("src/bom_conflict.py")}),
+        source_reader=_source_reader({"src/bom_conflict.py": decoded}),
+        limits=_limits(),
+    )
+
+    gaps = "\n".join(result.coverage_gaps)
+    assert "src/bom_conflict.py" in gaps
+    assert "could not be decoded using its declared encoding" in gaps
 
 
 def test_diff_records_unsupported_language_and_unresolved_python_edge_gaps() -> None:
@@ -316,6 +522,33 @@ def test_diff_excludes_documented_binary_vendor_generated_and_lock_paths() -> No
     assert rules["uv.lock"] == "lockfile"
     assert exclusion_reason("node_modules/pkg/index.js") == "vendor"
     assert exclusion_reason("src/app.py") is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/security.py",
+        "src/changes.py",
+        "src/authors.py",
+        "src/user.mapping.py",
+        "src/mapping.py",
+        "src/roadmap.py",
+        "src/user_mapper.py",
+    ],
+)
+def test_source_files_are_not_misclassified_as_docs_or_generated(path: str) -> None:
+    assert exclusion_reason(path) is None
+    assert _is_doc_path(path) is False
+    assert _subsystem(path)[0] == "domain"
+
+
+def test_documentation_and_generated_classification_stays_conservative() -> None:
+    assert _is_doc_path("README.md") is True
+    assert _is_doc_path("security") is True
+    assert _is_doc_path("docs/security.py") is True
+    assert exclusion_reason("src/app.js.map") == "generated"
+    assert exclusion_reason("src/feature.generated.py") == "generated"
+    assert exclusion_reason("src/user.mapping.py") is None
 
 
 def test_diff_no_changed_or_only_excluded_files_fails_explicitly() -> None:

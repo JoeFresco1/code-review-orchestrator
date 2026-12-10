@@ -25,17 +25,27 @@ Exclusion rules (recorded as :class:`Exclusion` values)
 Python reference coverage
 -------------------------
 One-hop callers and callees are static import edges between reviewable Python
-files (module imports and ``from`` imports, including relative imports).  The
-graph is one hop only.  Dynamic imports, runtime dispatch, modules without
-source text, syntax errors, ambiguous module names, and unsupported languages
-are reported as coverage gaps rather than treated as "no dependencies".
+files (module imports and ``from`` imports, including relative imports).
+Imports are matched exactly and, for normal package imports, below conventional
+``src/`` and ``lib/`` source roots.  The graph is one hop only.  Dynamic
+imports, runtime dispatch, modules without source text, syntax errors,
+ambiguous module names, and unsupported languages are reported as coverage
+gaps rather than treated as "no dependencies".  Source text containing
+surrogate escapes from non-UTF-8 bytes is reconstructed and decoded using its
+PEP 263 coding cookie (or UTF-8 BOM) when possible; a leading BOM is tolerated.
+Undecodable or unparseable source is recorded as a gap, never as an invented
+dependency, and source bytes are not retained or rewritten.
 
-When one import name maps to multiple inventory files (for example a ``.py``
-implementation and its ``.pyi`` stub, or ``pkg.py`` and ``pkg/__init__.py``),
-all candidates are attached to the reference graph and an explicit ambiguity
-coverage gap records the collision.  A repository-root ``__init__.py`` has no
-package identity but is still indexed for absolute imports; relative imports
-from it are recorded as gaps.
+When one import name maps to multiple inventory files at the same resolvable
+location (for example a ``.py`` implementation and its ``.pyi`` stub, or
+``pkg.py`` and ``pkg/__init__.py``), all candidates are attached to the
+reference graph and an explicit ambiguity coverage gap records the collision.
+Arbitrary suffix matches, such as a fixture copy or an unrelated nested module,
+are never attached; a gap records the discarded candidates.  Top-level
+standard-library and third-party imports are not resolved into nested internal
+files with the same leaf name; such shadowing candidates are reported as gaps.
+A repository-root ``__init__.py`` has no package identity but is still indexed
+for absolute imports; relative imports from it are recorded as gaps.
 
 Limits and the oversized single-file exception
 ----------------------------------------------
@@ -57,9 +67,11 @@ model participates in slicing.
 from __future__ import annotations
 
 import ast
+import io
 import os
 import re
 import sys
+import tokenize
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -294,12 +306,11 @@ _GENERATED_DIRECTORIES = frozenset(
     }
 )
 
-_GENERATED_NAME_MARKERS = (
+_GENERATED_NAME_SUFFIXES = (
     ".min.js",
     ".min.css",
     ".bundle.js",
     ".chunk.js",
-    ".generated.",
     "_pb2.py",
     "_pb2_grpc.py",
     "_grpc_pb2.py",
@@ -311,6 +322,7 @@ _GENERATED_NAME_MARKERS = (
     ".pb.h",
     ".map",
 )
+_GENERATED_NAME_INFIXES = (".generated.",)
 
 _BINARY_EXTENSIONS = frozenset(
     {
@@ -406,7 +418,9 @@ def _exclusion_reason(path: str) -> str | None:
         for directory in directories
     ):
         return "generated"
-    if any(marker in name for marker in _GENERATED_NAME_MARKERS):
+    if name.endswith(_GENERATED_NAME_SUFFIXES) or any(
+        marker in name for marker in _GENERATED_NAME_INFIXES
+    ):
         return "generated"
     if name in _BINARY_NAMES or suffix in _BINARY_EXTENSIONS:
         return "binary"
@@ -648,8 +662,11 @@ def _is_doc_path(path: str) -> bool:
     name = parts[-1]
     if any(part in _DOC_DIRECTORIES for part in parts[:-1]):
         return True
+    suffix = PurePosixPath(name).suffix.lower()
     if any(name.startswith(prefix) for prefix in _DOC_NAME_PREFIXES):
-        return True
+        # README/CHANGELOG/LICENSE-style names are documentation unless they
+        # are actual source files (for example ``security.py``).
+        return suffix not in _SOURCE_CODE_SUFFIXES
     return name.endswith(_DOC_SUFFIXES)
 
 
@@ -763,6 +780,62 @@ def _module_name(path: str) -> str:
     return ".".join(parts)
 
 
+_SOURCE_ROOT_NAMES = frozenset({"src", "lib"})
+
+
+def _source_root_module_name(path: str) -> str | None:
+    """Return the import name below a conventional source root, if any."""
+
+    parts = path.split("/")
+    if len(parts) < 2 or parts[0].lower() not in _SOURCE_ROOT_NAMES:
+        return None
+    name = _module_name("/".join(parts[1:]))
+    return name or None
+
+
+def _prepare_python_source(
+    path: str,
+    source: str,
+    gaps: set[str],
+) -> str | None:
+    """Return parseable Python text without altering repository evidence.
+
+    ``source_reader`` values normally come from bytes decoded with
+    ``surrogateescape``.  Such text cannot be passed directly to ``ast.parse``
+    because the parser re-encodes it as UTF-8.  When surrogate escapes are
+    present, reconstruct the original bytes and decode them using PEP 263
+    (coding cookie) or the UTF-8 BOM, exactly as Python's tokenizer would.
+    A leading UTF-8 BOM is stripped from already-decoded text.  If recovery is
+    impossible, no dependency edge is invented and an explicit gap is recorded.
+    """
+
+    if not any("\ud800" <= character <= "\udfff" for character in source):
+        return source[1:] if source.startswith("\ufeff") else source
+
+    try:
+        raw = source.encode("utf-8", errors="surrogateescape")
+    except UnicodeEncodeError:
+        gaps.add(
+            f"Python source for {path} contains unrecoverable surrogate escapes; "
+            "one-hop callers/callees were not resolved"
+        )
+        return None
+
+    try:
+        encoding, _lines = tokenize.detect_encoding(io.BytesIO(raw).readline)
+        decoded = raw.decode(encoding)
+    except (LookupError, SyntaxError, UnicodeDecodeError):
+        gaps.add(
+            f"Python source for {path} could not be decoded using its declared "
+            "encoding; one-hop callers/callees were not resolved"
+        )
+        return None
+
+    if decoded.startswith("\ufeff"):
+        decoded = decoded[1:]
+    return decoded
+
+
 def _parse_imports(tree: ast.AST) -> tuple[_ImportSpec, ...]:
     specs: list[_ImportSpec] = []
     for node in ast.walk(tree):
@@ -801,6 +874,105 @@ def _internal_top_level(dotted: str, top_levels: set[str]) -> bool:
     return top in top_levels
 
 
+@dataclass(slots=True)
+class _PythonResolver:
+    """Conservative module-name resolver for one-hop import edges.
+
+    Exact module names are always resolvable.  Imports are additionally
+    matched below the conventional ``src/`` and ``lib/`` source roots, which
+    supports normal package imports in a src-layout repository.  Arbitrary
+    suffix matches are used only to report a coverage gap, never to create an
+    edge: a fixture copy or an unrelated nested module must not be presented as
+    a proven dependency.
+    """
+
+    by_name: dict[str, set[str]]
+    source_root_map: dict[str, set[str]]
+    suffix_map: dict[str, set[str]]
+    gaps: set[str]
+
+    def _record_ambiguity(self, label: str, dotted: str, candidates: set[str]) -> None:
+        ordered = sorted(candidates, key=_path_key)
+        self.gaps.add(
+            f"ambiguous Python {label} {dotted!r} matched multiple files; "
+            f"all candidates were attached: {', '.join(ordered[:_MAX_GAP_SAMPLE])}"
+        )
+
+    def exact(self, dotted: str) -> frozenset[str]:
+        candidates = self.by_name.get(dotted)
+        if not candidates:
+            return frozenset()
+        if len(candidates) > 1:
+            self._record_ambiguity("module name", dotted, candidates)
+        return frozenset(candidates)
+
+    def absolute(self, dotted: str) -> frozenset[str]:
+        exact = self.exact(dotted)
+        if exact:
+            return exact
+        candidates = self.source_root_map.get(dotted)
+        if not candidates:
+            return frozenset()
+        if len(candidates) > 1:
+            self._record_ambiguity("source-root module name", dotted, candidates)
+        return frozenset(candidates)
+
+    def longest_exact(self, dotted: str) -> frozenset[str]:
+        parts = dotted.split(".")
+        for end in range(len(parts), 0, -1):
+            paths = self.exact(".".join(parts[:end]))
+            if paths:
+                return paths
+        return frozenset()
+
+    def longest_absolute(self, dotted: str) -> frozenset[str]:
+        parts = dotted.split(".")
+        for end in range(len(parts), 0, -1):
+            paths = self.absolute(".".join(parts[:end]))
+            if paths:
+                return paths
+        return frozenset()
+
+    def shadow(self, dotted: str) -> frozenset[str]:
+        """Return files sharing the name, for gap reporting only."""
+
+        return frozenset(self.suffix_map.get(dotted, ()))
+
+    def record_shadow(
+        self,
+        dotted: str,
+        importer: str,
+        candidates: frozenset[str],
+        *,
+        stdlib: bool,
+    ) -> None:
+        ordered = sorted(candidates, key=_path_key)
+        if stdlib:
+            self.gaps.add(
+                f"standard-library Python import {dotted!r} in {importer} was not "
+                "linked to internal file(s) with the same name: "
+                f"{', '.join(ordered[:_MAX_GAP_SAMPLE])}; the standard-library "
+                "module was assumed"
+            )
+            return
+        self.gaps.add(
+            f"absolute Python import {dotted!r} in {importer} was not linked by "
+            "suffix to internal file(s) with the same name: "
+            f"{', '.join(ordered[:_MAX_GAP_SAMPLE])}; the import may be third-party "
+            "or unrelated"
+        )
+
+    def record_local_stdlib_shadow(
+        self, dotted: str, importer: str, candidates: frozenset[str]
+    ) -> None:
+        ordered = sorted(candidates, key=_path_key)
+        self.gaps.add(
+            f"standard-library Python import {dotted!r} in {importer} also matches "
+            "local module(s); local candidates were attached: "
+            f"{', '.join(ordered[:_MAX_GAP_SAMPLE])}"
+        )
+
+
 def _build_python_index(
     inventory: Sequence[str],
     source_reader: SourceReader,
@@ -820,9 +992,12 @@ def _build_python_index(
             continue
         if not isinstance(source, str):
             raise TypeError(f"source_reader must return str or None for {path!r}")
+        prepared = _prepare_python_source(path, source, gaps)
+        if prepared is None:
+            continue
         try:
-            tree = ast.parse(source, filename=path)
-        except SyntaxError:
+            tree = ast.parse(prepared, filename=path)
+        except (SyntaxError, UnicodeError, ValueError, RecursionError):
             parse_failures.append(path)
             continue
         full_name = _module_name(path)
@@ -835,52 +1010,30 @@ def _build_python_index(
         )
 
     by_name: dict[str, set[str]] = {}
+    source_root_map: dict[str, set[str]] = {}
     suffix_map: dict[str, set[str]] = {}
     for path, module in modules.items():
-        if not module.full_name:
-            # The repository-root ``__init__.py`` has no package identity, but
-            # its absolute imports are still valid caller edges.
-            continue
-        by_name.setdefault(module.full_name, set()).add(path)
-        segments = module.full_name.split(".")
-        for start in range(len(segments)):
-            suffix_map.setdefault(".".join(segments[start:]), set()).add(path)
+        if module.full_name:
+            by_name.setdefault(module.full_name, set()).add(path)
+            segments = module.full_name.split(".")
+            for start in range(len(segments)):
+                suffix_map.setdefault(".".join(segments[start:]), set()).add(path)
+        source_root_name = _source_root_module_name(path)
+        if source_root_name is not None:
+            source_root_map.setdefault(source_root_name, set()).add(path)
 
-    def _record_ambiguity(label: str, dotted: str, candidates: set[str]) -> None:
-        ordered = sorted(candidates, key=_path_key)
-        gaps.add(
-            f"ambiguous Python {label} {dotted!r} matched multiple files; "
-            f"all candidates were attached: {', '.join(ordered[:_MAX_GAP_SAMPLE])}"
-        )
-
-    def resolve_all(dotted: str) -> frozenset[str]:
-        exact = by_name.get(dotted)
-        if exact:
-            if len(exact) > 1:
-                _record_ambiguity("module name", dotted, exact)
-            return frozenset(exact)
-        candidates = suffix_map.get(dotted)
-        if not candidates:
-            return frozenset()
-        if len(candidates) > 1:
-            _record_ambiguity("module reference", dotted, candidates)
-        return frozenset(candidates)
-
-    def resolve_longest(dotted: str) -> frozenset[str]:
-        parts = dotted.split(".")
-        for end in range(len(parts), 0, -1):
-            paths = resolve_all(".".join(parts[:end]))
-            if paths:
-                return paths
-        return frozenset()
+    resolver = _PythonResolver(
+        by_name=by_name,
+        source_root_map=source_root_map,
+        suffix_map=suffix_map,
+        gaps=gaps,
+    )
 
     edges: dict[str, set[str]] = {}
     for path, module in modules.items():
         destinations: set[str] = set()
         for spec in module.imports:
-            destinations.update(
-                _resolve_import(spec, module, resolve_all, resolve_longest, top_levels, gaps)
-            )
+            destinations.update(_resolve_import(spec, module, resolver, top_levels, gaps))
         destinations.discard(path)
         edges[path] = destinations
 
@@ -910,15 +1063,29 @@ def _build_python_index(
 def _resolve_import(
     spec: _ImportSpec,
     module: _PyModule,
-    resolve: Callable[[str], frozenset[str]],
-    resolve_longest: Callable[[str], frozenset[str]],
+    resolver: _PythonResolver,
     top_levels: set[str],
     gaps: set[str],
 ) -> set[str]:
     if not spec.is_from:
-        paths = resolve_longest(spec.module)
+        top_level = spec.module.split(".", 1)[0]
+        if top_level in sys.stdlib_module_names:
+            local = resolver.longest_exact(spec.module)
+            if local:
+                resolver.record_local_stdlib_shadow(spec.module, module.path, local)
+                return set(local)
+            shadow = resolver.shadow(spec.module)
+            if shadow:
+                resolver.record_shadow(spec.module, module.path, shadow, stdlib=True)
+            return set()
+
+        paths = resolver.longest_absolute(spec.module)
         if paths:
             return set(paths)
+        shadow = resolver.shadow(spec.module)
+        if shadow:
+            resolver.record_shadow(spec.module, module.path, shadow, stdlib=False)
+            return set()
         if _internal_top_level(spec.module, top_levels):
             gaps.add(f"unresolved Python import in {module.path}: {spec.module}")
         return set()
@@ -932,27 +1099,69 @@ def _resolve_import(
             )
             return set()
         target = f"{base}.{spec.module}" if spec.module else base
-    else:
-        target = spec.module
-        if not target:
-            gaps.add(f"unresolved Python import in {module.path}: empty module name")
-            return set()
+        relative_submodules: set[str] = set()
+        for name in spec.names:
+            if name == "*":
+                continue
+            relative_submodules.update(resolver.exact(f"{target}.{name}"))
+        module_paths = resolver.exact(target)
+        if relative_submodules:
+            result = set(module_paths)
+            result.update(relative_submodules)
+            return result
+        if module_paths:
+            return set(module_paths)
+        gaps.add(f"unresolved relative Python import in {module.path}: {target}")
+        return set()
+
+    target = spec.module
+    if not target:
+        gaps.add(f"unresolved Python import in {module.path}: empty module name")
+        return set()
+
+    top_level = target.split(".", 1)[0]
+    if top_level in sys.stdlib_module_names:
+        module_paths = resolver.exact(target)
+        if module_paths:
+            resolver.record_local_stdlib_shadow(target, module.path, module_paths)
+            result = set(module_paths)
+            for name in spec.names:
+                if name != "*":
+                    result.update(resolver.exact(f"{target}.{name}"))
+            return result
+        for candidate in _import_candidates(target, spec.names):
+            shadow = resolver.shadow(candidate)
+            if shadow:
+                resolver.record_shadow(candidate, module.path, shadow, stdlib=True)
+                break
+        return set()
 
     submodules: set[str] = set()
     for name in spec.names:
         if name == "*":
             continue
-        submodules.update(resolve(f"{target}.{name}"))
+        submodules.update(resolver.absolute(f"{target}.{name}"))
+    module_paths = resolver.absolute(target)
     if submodules:
-        return submodules
-
-    module_paths = resolve(target)
+        result = set(module_paths)
+        result.update(submodules)
+        return result
     if module_paths:
         return set(module_paths)
-    if spec.level or _internal_top_level(target, top_levels):
-        kind = "relative Python import" if spec.level else "Python import"
-        gaps.add(f"unresolved {kind} in {module.path}: {target}")
+    for candidate in _import_candidates(target, spec.names):
+        shadow = resolver.shadow(candidate)
+        if shadow:
+            resolver.record_shadow(candidate, module.path, shadow, stdlib=False)
+            return set()
+    if _internal_top_level(target, top_levels):
+        gaps.add(f"unresolved Python import in {module.path}: {target}")
     return set()
+
+
+def _import_candidates(target: str, names: tuple[str, ...]) -> tuple[str, ...]:
+    candidates = [target]
+    candidates.extend(f"{target}.{name}" for name in names if name != "*")
+    return tuple(dict.fromkeys(candidates))
 
 
 _UNSUPPORTED_CODE_SUFFIXES = frozenset(
@@ -1004,6 +1213,9 @@ _UNSUPPORTED_CODE_SUFFIXES = frozenset(
         ".sv",
     }
 )
+
+_PYTHON_SUFFIXES = frozenset({".py", ".pyi"})
+_SOURCE_CODE_SUFFIXES = _UNSUPPORTED_CODE_SUFFIXES | _PYTHON_SUFFIXES
 
 
 def _unsupported_language_gap(path: str) -> str | None:
