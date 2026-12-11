@@ -172,7 +172,9 @@ CASES = (
             deleted=("# TODO: authenticate later",),
             added=("# TODO: authenticate later, maybe",),
         ),
-        non_trivial=False,
+        true_flags=frozenset({"touchesDataIntegrity"}),
+        non_trivial=True,
+        uncertain=True,
         changed_files=1,
         changed_lines=2,
     ),
@@ -185,7 +187,9 @@ CASES = (
             deleted=("value = 1",),
             added=("value    =    1",),
         ),
-        non_trivial=False,
+        true_flags=frozenset({"touchesDataIntegrity"}),
+        non_trivial=True,
+        uncertain=True,
         changed_files=1,
         changed_lines=2,
     ),
@@ -437,6 +441,69 @@ def test_real_git_diff_counts_space_and_quoted_non_ascii_paths(
     assert profile.data_integrity_uncertain is True
 
 
+_NONTRIVIAL_REAL_DIFF_CASES = (
+    (
+        "string-whitespace",
+        'def msg():\n    return "hello world"\n',
+        'def msg():\n    return "helloworld"\n',
+    ),
+    (
+        "statement-reorder",
+        "def f(x):\n    x = clean(x)\n    return store(x)\n",
+        "def f(x):\n    return store(x)\n    x = clean(x)\n",
+    ),
+    (
+        "reindent",
+        "def f(x):\n    return x\n",
+        "def f(x):\n  return x\n",
+    ),
+    (
+        "comment-only",
+        "def f(x):\n    return x\n",
+        "def f(x):\n    # note\n    return x\n",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "before", "after"),
+    _NONTRIVIAL_REAL_DIFF_CASES,
+    ids=[case[0] for case in _NONTRIVIAL_REAL_DIFF_CASES],
+)
+@pytest.mark.skipif(shutil.which("git") is None, reason="git executable is required")
+def test_real_git_line_modifications_activate_correctness(
+    tmp_path: Path, case_id: str, before: str, after: str
+) -> None:
+    repo = tmp_path / case_id
+    repo.mkdir()
+    _run_git(repo, "init", "-q")
+    _run_git(repo, "config", "user.email", "surface@example.com")
+    _run_git(repo, "config", "user.name", "Surface Test")
+    _run_git(repo, "config", "core.autocrlf", "false")
+
+    path = "src/app.py"
+    file_path = repo / path
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_text(before, encoding="utf-8", newline="\n")
+    _run_git(repo, "add", "-A")
+    _run_git(repo, "commit", "-qm", "base")
+
+    file_path.write_text(after, encoding="utf-8", newline="\n")
+    patch = _run_git(repo, "diff", "--no-ext-diff", "--no-textconv")
+    profile = profile_surface((path,), mode="diff", diff_text=patch)
+    lenses = route_lenses(
+        profile.manifest.to_contract_dict(),
+        non_trivial=profile.non_trivial,
+        data_integrity_uncertain=profile.data_integrity_uncertain,
+    )
+
+    assert profile.manifest.changedFilesCount == 1
+    assert profile.manifest.changedLinesCount > 0
+    assert profile.non_trivial is True
+    assert "correctness_domain" in lenses
+    assert profile.manifest.touchesTests is False
+
+
 def test_counts_only_actual_changed_target_files_and_lines() -> None:
     diff_text = "\n".join(
         (
@@ -473,7 +540,7 @@ def test_comment_only_diff_is_not_masked_by_supplied_source() -> None:
         sources={path: "def authenticate(request):\n    return request.user\n"},
     )
 
-    assert profile.non_trivial is False
+    assert profile.non_trivial is True
     assert profile.manifest.touchesAuthOrPermissions is False
     assert profile.manifest.touchesExternalInputOrQueries is False
 
@@ -485,6 +552,64 @@ def test_missing_source_text_is_explicit_and_conservative() -> None:
     assert profile.data_integrity_uncertain is True
     assert any("No source text was supplied" in note for note in profile.coverage_notes)
     assert any("could not be determined" in reason for reason in profile.uncertainties)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "patch"),
+    (
+        (
+            "mode-only",
+            "diff --git a/src/auth/service.py b/src/auth/service.py\n"
+            "old mode 100644\n"
+            "new mode 100755\n",
+        ),
+        (
+            "binary",
+            "diff --git a/src/auth/service.py b/src/auth/service.py\n"
+            "index 0000000..1111111 100644\n"
+            "Binary files a/src/auth/service.py and b/src/auth/service.py differ\n",
+        ),
+        (
+            "empty-new-file",
+            "diff --git a/src/auth/service.py b/src/auth/service.py\n"
+            "new file mode 100644\n"
+            "index 0000000..e69de29\n"
+            "--- /dev/null\n"
+            "+++ b/src/auth/service.py\n",
+        ),
+    ),
+    ids=["mode-only", "binary", "empty-new-file"],
+)
+def test_path_flags_apply_without_content_lines(case_id: str, patch: str) -> None:
+    path = "src/auth/service.py"
+    profile = profile_surface((path,), mode="diff", diff_text=patch)
+    lenses = route_lenses(
+        profile.manifest.to_contract_dict(),
+        non_trivial=profile.non_trivial,
+        data_integrity_uncertain=profile.data_integrity_uncertain,
+    )
+
+    assert profile.manifest.touchesAuthOrPermissions is True
+    assert profile.manifest.changedFilesCount == 1
+    assert profile.manifest.changedLinesCount == 0
+    assert profile.non_trivial is False
+    assert "security_trust" in lenses
+    assert any(
+        "contained no added or deleted content lines" in note for note in profile.coverage_notes
+    )
+
+
+def test_empty_auth_source_keeps_path_flag_and_records_coverage() -> None:
+    path = "src/auth/service.py"
+    profile = profile_surface((path,), mode="cold_repo", sources={path: ""})
+
+    assert profile.manifest.touchesAuthOrPermissions is True
+    assert profile.non_trivial is True
+    assert any(
+        "Source text for application target" in note and "was empty" in note
+        for note in profile.coverage_notes
+    )
+    assert any("path-based signals were still applied" in note for note in profile.coverage_notes)
 
 
 def test_limitations_are_always_documented() -> None:

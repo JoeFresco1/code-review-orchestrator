@@ -16,11 +16,13 @@ Limitations (also returned as a coverage note)
 * Flags are **signals, not semantic proof**.  A matched keyword does not prove
   an exploitable auth flaw, an unsafe migration, or a broken invariant.
 * Comment-only, docstring-only, generated, and binary changes are not analyzed
-  semantically.  Full-line comments are ignored; diff line counts still count
-  every added/deleted line as reported by the diff.
-* A comment-only or whitespace-only non-test application change is not
-  ``non_trivial`` even though its lines appear in ``changedLinesCount``.
-* When any substantive application change has no explicit invariant rule match,
+  semantically for touch flags.  Full-line comments are ignored for keyword
+  classification; diff line counts still count every added/deleted line.
+* Non-triviality is line-based and deliberately non-normalizing: any added or
+  deleted line in a changed non-test, non-documentation target file makes the
+  change non-trivial, including comment-only, string-whitespace, reindent, and
+  reordered-line diffs.
+* When any changed-line application change has no explicit invariant rule match,
   or when an in-scope application file has no supplied text, the profiler
   cannot establish that persistent invariants are unaffected.  It then sets
   ``touchesDataIntegrity`` conservatively, reports
@@ -37,7 +39,6 @@ Limitations (also returned as a coverage note)
 from __future__ import annotations
 
 import re
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -63,10 +64,11 @@ class SurfaceProfile:
         manifest: The existing contract ``SurfaceManifest`` including the
             eight touch flags and non-negative change counts.
         non_trivial: Explicit non-trivial-change determination.  Diff mode
-            requires a substantive (non-comment, non-whitespace) added,
-            modified, or deleted line in a changed non-test, non-documentation
-            target file.  Cold mode uses the presence of reviewable
-            non-test application code in ``target_files``.
+            requires at least one added or deleted line in a changed non-test,
+            non-documentation target file.  Lines are not normalized or
+            cancelled, so comment-only, reindent, and reordered-line diffs are
+            non-trivial.  Cold mode uses the presence of reviewable non-test
+            application code in ``target_files``.
         data_integrity_uncertain: True when the data-integrity surface could
             not be determined.  In that case ``touchesDataIntegrity`` is set
             conservatively and the router must also activate ``data_migrations``
@@ -359,34 +361,6 @@ def _code_lines(lines: Sequence[str]) -> tuple[str, ...]:
     )
 
 
-def _is_comment_only(line: str) -> bool:
-    stripped = line.lstrip()
-    return not stripped or stripped.startswith(_COMMENT_PREFIXES)
-
-
-def _normalize_whitespace(line: str) -> str:
-    return "".join(line.split())
-
-
-def _has_substantive_change(deleted: Sequence[str], added: Sequence[str]) -> bool:
-    """Return True when a hunk changes more than whitespace or comments."""
-
-    unmatched_deleted = Counter(_normalize_whitespace(line) for line in deleted)
-    unmatched_added: list[str] = []
-    for line in added:
-        key = _normalize_whitespace(line)
-        if unmatched_deleted.get(key, 0) > 0:
-            unmatched_deleted[key] -= 1
-        else:
-            unmatched_added.append(line)
-
-    leftover = list(unmatched_deleted.elements()) + unmatched_added
-    return any(
-        line.strip() and not _is_comment_only(line) and _normalize_whitespace(line)
-        for line in leftover
-    )
-
-
 # ---------------------------------------------------------------------------
 # Diff parsing
 # ---------------------------------------------------------------------------
@@ -398,7 +372,6 @@ class _DiffFile:
     new_path: str | None = None
     added_lines: list[str] = field(default_factory=list)
     deleted_lines: list[str] = field(default_factory=list)
-    substantive: bool = False
     has_headers: bool = False
 
     def matched_targets(self, targets: set[str]) -> set[str]:
@@ -518,8 +491,6 @@ def _hunk_counts(header: str) -> tuple[int, int] | None:
 def _record_hunk(entry: _DiffFile, deleted: list[str], added: list[str]) -> None:
     entry.deleted_lines.extend(deleted)
     entry.added_lines.extend(added)
-    if _has_substantive_change(deleted, added):
-        entry.substantive = True
 
 
 @dataclass(slots=True)
@@ -694,6 +665,13 @@ def _validate_sources(sources: Mapping[str, str] | None) -> dict[str, str]:
     return normalized
 
 
+def _apply_path_rules(target: str, flags: dict[str, bool]) -> None:
+    tokens = _path_tokens(target)
+    for flag, expected_tokens in _PATH_TOKEN_RULES.items():
+        if tokens & expected_tokens:
+            flags[flag] = True
+
+
 def _apply_rules(
     target: str,
     lines: Sequence[str],
@@ -702,10 +680,7 @@ def _apply_rules(
     *,
     nontrivial_change: bool,
 ) -> None:
-    tokens = _path_tokens(target)
-    for flag, expected_tokens in _PATH_TOKEN_RULES.items():
-        if tokens & expected_tokens:
-            flags[flag] = True
+    _apply_path_rules(target, flags)
 
     code = _code_lines(lines)
     content = "\n".join(code)
@@ -720,7 +695,7 @@ def _apply_rules(
         flags["touchesDataIntegrity"] = True
     elif nontrivial_change:
         # Keyword absence is not proof of invariant absence.  Unless an explicit
-        # rule established the surface, a substantive application change is
+        # rule established the surface, any changed-line application file is
         # conservatively treated as potentially invariant-affecting.
         flags["touchesDataIntegrity"] = True
         if _PERSISTENCE_PATTERN.search(content):
@@ -832,7 +807,7 @@ def profile_surface(
         if target in target_set
     }
     diff_lines_by_target: dict[str, list[str]] = {}
-    substantive_targets: set[str] = set()
+    line_changed_targets: set[str] = set()
 
     if mode == "cold_repo":
         if diff_text is not None:
@@ -853,8 +828,8 @@ def profile_surface(
                 target_lines = diff_lines_by_target.setdefault(target, [])
                 target_lines.extend(entry.added_lines)
                 target_lines.extend(entry.deleted_lines)
-            if entry.substantive:
-                substantive_targets.update(
+            if entry.added_lines or entry.deleted_lines:
+                line_changed_targets.update(
                     target for target in matched if target in application_targets
                 )
                 if any(target in application_targets for target in matched):
@@ -898,16 +873,28 @@ def profile_surface(
             else diff_lines_by_target.get(target) or source_by_target.get(target)
         )
         if not lines:
-            notes.append(
-                f"No source text was supplied for application target {target}; only "
-                "path-based signals are available."
-            )
+            _apply_path_rules(target, flags)
+            if mode == "diff" and target in diff_lines_by_target:
+                notes.append(
+                    f"Diff for application target {target} contained no added or "
+                    "deleted content lines; path-based signals were still applied."
+                )
+            elif target in source_by_target:
+                notes.append(
+                    f"Source text for application target {target} was empty; "
+                    "path-based signals were still applied."
+                )
+            else:
+                notes.append(
+                    f"No source text was supplied for application target {target}; "
+                    "path-based signals were still applied."
+                )
             changed = mode == "cold_repo" or target in changed_targets
             if changed:
                 flags["touchesDataIntegrity"] = True
                 uncertainties.append(
-                    f"no source text was supplied for application target {target}, so "
-                    "its data-integrity surface could not be determined"
+                    f"no source content was available for application target {target}, "
+                    "so its data-integrity surface could not be determined"
                 )
             continue
         _apply_rules(
@@ -915,7 +902,7 @@ def profile_surface(
             lines,
             flags,
             uncertainties,
-            nontrivial_change=(mode == "cold_repo" or target in substantive_targets),
+            nontrivial_change=(mode == "cold_repo" or target in line_changed_targets),
         )
 
     for uncertainty in uncertainties:
