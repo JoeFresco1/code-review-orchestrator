@@ -34,6 +34,13 @@ and blob payloads stay as raw ``bytes`` so arbitrary file content is never
 silently re-encoded or lossily decoded. Blob reads use ``cat-file`` plumbing,
 which does not apply worktree filters or textconv conversion. Git symlink blobs
 (mode ``120000``) are rejected instead of returning link-target text as source.
+
+Pinned patch generation deliberately runs with no attribute source: a temporary
+bare Git directory holds no ``info/attributes``, no worktree exists, and global
+and system attribute files are disabled. Git's content-based binary detection
+still identifies true NUL-containing binaries, while mutable or committed
+``-diff``/``binary`` attributes cannot turn a text change into an unexamined
+binary notice.
 """
 
 from __future__ import annotations
@@ -42,7 +49,8 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Sequence
+import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -91,6 +99,7 @@ _CONFIG_OVERRIDES: tuple[tuple[str, str], ...] = (
     ("core.pager", "cat"),
     ("core.quotePath", "false"),
     ("core.worktree", ""),
+    ("core.attributesFile", os.devnull),
     ("core.autocrlf", "false"),
     ("core.safecrlf", "false"),
     ("pager.diff", "false"),
@@ -122,6 +131,7 @@ _ENV_VARS_TO_DROP = (
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_REPLACE_REF_BASE",
+    "GIT_ATTR_SOURCE",
     "GIT_EXTERNAL_DIFF",
     "GIT_DIFF_OPTS",
     "GIT_ASKPASS",
@@ -515,33 +525,48 @@ def read_patch(
 ) -> bytes:
     """Return the raw unified patch for the pinned ``base..head`` range.
 
-    External diff drivers and textconv filters are disabled, colour is disabled,
-    relocations are disabled, and prefixes/context are fixed so the patch is
-    stable regardless of repository-local configuration.
+    Patch generation runs in a temporary bare Git directory outside the
+    repository root, its per-worktree Git directory, and its common Git
+    directory. It has no attribute source, so dirty or untracked worktree
+    ``.gitattributes``, ``.git/info/attributes``, index state, and committed
+    attribute overrides cannot mark a text change as binary. Git's content-based
+    binary detection is retained, so true NUL-containing binaries still produce
+    binary notices. External diff drivers and textconv filters are disabled,
+    colour is disabled, relocations are disabled, and prefixes/context are fixed.
     """
 
     base_commit = _coerce_commit(repository, base)
     head_commit = _coerce_commit(repository, head)
-    return _run_git(
-        repository.root,
-        (
-            "diff",
-            "--patch",
-            "--full-index",
-            "--unified=3",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-relative",
-            "--ignore-submodules=none",
-            base_commit.sha,
-            head_commit.sha,
-            "--",
-        ),
-    )
+    object_directory = _object_directory(repository)
+    temp_parent = _safe_temp_parent(repository)
+
+    with tempfile.TemporaryDirectory(prefix="code-review-git-patch-", dir=temp_parent) as temp:
+        git_directory = Path(temp)
+        _write_attribute_free_git_directory(git_directory, head_commit.sha)
+        return _run_git(
+            repository.root,
+            (
+                "diff",
+                "--patch",
+                "--full-index",
+                "--unified=3",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-relative",
+                "--ignore-submodules=none",
+                base_commit.sha,
+                head_commit.sha,
+                "--",
+            ),
+            environment_overrides={
+                "GIT_DIR": os.fspath(git_directory),
+                "GIT_OBJECT_DIRECTORY": os.fspath(object_directory),
+            },
+        )
 
 
 def read_diff(
@@ -792,8 +817,93 @@ def _build_command(root: Path, arguments: Sequence[str]) -> list[str]:
     return command
 
 
-def _run_git(root: Path, arguments: Sequence[str]) -> bytes:
+@lru_cache(maxsize=64)
+def _object_directory(repository: Repository) -> Path:
+    output = _run_git(
+        repository.root,
+        ("rev-parse", "--path-format=absolute", "--git-path", "objects"),
+    )
+    path = Path(_decode_single_line(output, "object directory"))
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise RepositoryUnavailable(f"object directory is unavailable: {path}") from exc
+    if not resolved.is_dir():
+        raise RepositoryUnavailable(f"object directory is not a directory: {resolved}")
+    return resolved
+
+
+def _safe_temp_parent(repository: Repository) -> Path:
+    # Linked worktrees keep the per-worktree git dir and common git dir outside
+    # the worktree root, so all three locations must be excluded.
+    excluded = {
+        repository.root.resolve(),
+        repository.git_dir.resolve(),
+        _common_git_directory(repository),
+    }
+    candidates = (
+        Path(tempfile.gettempdir()).resolve(),
+        repository.root.parent.resolve(),
+    )
+    for candidate in candidates:
+        if not any(candidate.is_relative_to(metadata) for metadata in excluded):
+            return candidate
+    raise GitError(
+        "no temporary directory outside the repository and its Git metadata is available"
+    )
+
+
+@lru_cache(maxsize=64)
+def _common_git_directory(repository: Repository) -> Path:
+    output = _run_git(
+        repository.root,
+        ("rev-parse", "--path-format=absolute", "--git-common-dir"),
+    )
+    path = Path(_decode_single_line(output, "common git directory"))
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise RepositoryUnavailable(f"common Git directory is unavailable: {path}") from exc
+    if not resolved.is_dir():
+        raise RepositoryUnavailable(f"common Git directory is not a directory: {resolved}")
+    return resolved
+
+
+def _write_attribute_free_git_directory(git_directory: Path, head_sha: str) -> None:
+    """Populate a minimal bare git dir with no local config or attributes."""
+
+    object_format_version = 1 if len(head_sha) == 64 else 0
+    config_lines = [
+        "[core]",
+        f"\trepositoryformatversion = {object_format_version}",
+        "\tbare = true",
+    ]
+    if object_format_version == 1:
+        config_lines.extend(("[extensions]", "\tobjectformat = sha256"))
+
+    (git_directory / "refs").mkdir()
+    (git_directory / "HEAD").write_text(
+        "ref: refs/heads/main\n",
+        encoding="ascii",
+        newline="",
+    )
+    (git_directory / "config").write_text(
+        "\n".join(config_lines) + "\n",
+        encoding="ascii",
+        newline="",
+    )
+
+
+def _run_git(
+    root: Path,
+    arguments: Sequence[str],
+    *,
+    environment_overrides: Mapping[str, str] | None = None,
+) -> bytes:
     command = _build_command(root, arguments)
+    environment = _git_environment()
+    if environment_overrides is not None:
+        environment.update(environment_overrides)
     try:
         completed = subprocess.run(  # noqa: B603 - fixed argument list, shell=False
             command,
@@ -802,7 +912,7 @@ def _run_git(root: Path, arguments: Sequence[str]) -> bytes:
             check=False,
             shell=False,
             timeout=_COMMAND_TIMEOUT_SECONDS,
-            env=_git_environment(),
+            env=environment,
         )
     except FileNotFoundError as exc:
         raise GitUnavailable("git executable was not found") from exc

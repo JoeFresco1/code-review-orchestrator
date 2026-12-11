@@ -27,6 +27,7 @@ from code_review_engine.git_reader import (
     ChangedPath,
     Commit,
     GitCommandError,
+    GitError,
     GitTimeout,
     GitUnavailable,
     InvalidPath,
@@ -177,6 +178,43 @@ def _snapshot(repo: Path) -> dict[str, object]:
         "index": index_digest,
         "files": files,
     }
+
+
+def _tree_digest(root: Path) -> dict[str, str | None]:
+    """Hash every file and record every directory below *root*."""
+
+    digest: dict[str, str | None] = {}
+    for current, directories, files in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        directories.sort()
+        files.sort()
+        for name in directories:
+            path = current_path / name
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                digest[relative] = f"symlink:{os.readlink(path)}"
+            else:
+                digest[f"{relative}/"] = None
+        for name in files:
+            path = current_path / name
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                digest[relative] = f"symlink:{os.readlink(path)}"
+            else:
+                digest[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digest
+
+
+def _linked_worktree(tmp_path: Path) -> tuple[Path, str, str]:
+    main = _init_repo(tmp_path)
+    _write_text(main, "src/app.py", "base\n")
+    base = _commit(main, "base")
+    _write_text(main, "src/app.py", "head\n")
+    head = _commit(main, "head")
+
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", "-q", "--detach", str(linked), head)
+    return linked, base, head
 
 
 def test_open_repository_resolves_root_from_subdirectory(tmp_path: Path) -> None:
@@ -389,6 +427,210 @@ def test_read_diff_ignores_dirty_and_untracked_worktree_state(tmp_path: Path) ->
 
     assert read_diff(repository, base, head) == committed
     assert b"dirty worktree" not in committed.patch
+
+
+def _assert_text_patch_despite_attributes(
+    repo: Path,
+    base: str,
+    head: str,
+) -> None:
+    """Assert ordinary Git is affected but pinned read_diff is not."""
+
+    expected_binary = b"Binary files a/src/app.py and b/src/app.py differ"
+    assert expected_binary in _git(repo, "diff", "--patch", base, head)
+    before = _snapshot(repo)
+
+    repository = open_repository(repo)
+    result = read_diff(repository, base, head)
+
+    assert [item.path for item in result.changed_paths] == ["src/app.py"]
+    assert b"+    return user.strip()" in result.patch
+    assert expected_binary not in result.patch
+    assert _snapshot(repo) == before
+
+
+def test_dirty_tracked_gitattributes_cannot_mark_text_patch_binary(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _write_text(repo, ".gitattributes", "*.html -diff\n")
+    _write_text(repo, "src/app.py", "def run(user):\n    return user\n")
+    base = _commit(repo, "base")
+
+    _write_text(repo, "src/app.py", "def run(user):\n    return user.strip()\n")
+    head = _commit(repo, "head")
+    _write_text(repo, ".gitattributes", "*.py -diff\n")
+
+    _assert_text_patch_despite_attributes(repo, base, head)
+
+
+def test_untracked_gitattributes_cannot_mark_text_patch_binary(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _write_text(repo, "src/app.py", "def run(user):\n    return user\n")
+    base = _commit(repo, "base")
+
+    _write_text(repo, "src/app.py", "def run(user):\n    return user.strip()\n")
+    head = _commit(repo, "head")
+    _write_text(repo, ".gitattributes", "*.py -diff\n")
+
+    _assert_text_patch_despite_attributes(repo, base, head)
+
+
+def test_git_info_attributes_cannot_mark_text_patch_binary(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _write_text(repo, "src/app.py", "def run(user):\n    return user\n")
+    base = _commit(repo, "base")
+
+    _write_text(repo, "src/app.py", "def run(user):\n    return user.strip()\n")
+    head = _commit(repo, "head")
+
+    info_attributes = repo / ".git" / "info" / "attributes"
+    info_attributes.parent.mkdir(parents=True, exist_ok=True)
+    info_attributes.write_text("*.py -diff\n", encoding="utf-8", newline="")
+    info_before = info_attributes.read_bytes()
+
+    _assert_text_patch_despite_attributes(repo, base, head)
+
+    assert info_attributes.read_bytes() == info_before
+
+
+def test_pinned_patch_preserves_true_binary_handling(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _write_bytes(repo, "data.bin", b"\x00\x01old")
+    _write_text(repo, "src/app.py", "def run(user):\n    return user\n")
+    base = _commit(repo, "base")
+
+    _write_bytes(repo, "data.bin", b"\x00\x01new")
+    _write_text(repo, "src/app.py", "def run(user):\n    return user.strip()\n")
+    head = _commit(repo, "head")
+    _write_text(repo, ".gitattributes", "*.py -diff\n")
+
+    before = _snapshot(repo)
+    repository = open_repository(repo)
+    result = read_diff(repository, base, head)
+
+    assert b"+    return user.strip()" in result.patch
+    assert b"Binary files a/data.bin and b/data.bin differ" in result.patch
+    assert b"Binary files a/src/app.py and b/src/app.py differ" not in result.patch
+    assert _snapshot(repo) == before
+
+
+def test_patch_temporary_directory_falls_back_outside_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    _write_text(repo, "src/app.py", "base\n")
+    base = _commit(repo, "base")
+    _write_text(repo, "src/app.py", "head\n")
+    head = _commit(repo, "head")
+
+    before = _snapshot(repo)
+    monkeypatch.setattr(git_reader.tempfile, "gettempdir", lambda: str(repo))
+    repository = open_repository(repo)
+    result = read_diff(repository, base, head)
+
+    assert b"+head" in result.patch
+    assert not list(repo.glob("code-review-git-patch-*"))
+    assert _snapshot(repo) == before
+
+
+@pytest.mark.parametrize(
+    "metadata_kind",
+    ("worktree_root", "per_worktree_git_dir", "common_git_dir"),
+)
+def test_linked_worktree_temp_directory_never_targets_git_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    metadata_kind: str,
+) -> None:
+    linked, base, head = _linked_worktree(tmp_path)
+    repository = open_repository(linked)
+    common_directory = Path(
+        _text(
+            _git(
+                linked,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+            )
+        ).strip()
+    ).resolve()
+
+    assert common_directory == git_reader._common_git_directory(repository)
+    assert repository.git_dir.is_relative_to(common_directory)
+    assert not repository.git_dir.is_relative_to(repository.root)
+    assert not common_directory.is_relative_to(repository.root)
+
+    if metadata_kind == "worktree_root":
+        unsafe_temp = repository.root / "temp-base"
+        assert unsafe_temp.is_relative_to(repository.root)
+    elif metadata_kind == "per_worktree_git_dir":
+        unsafe_temp = repository.git_dir / "temp-base"
+        assert unsafe_temp.is_relative_to(repository.git_dir)
+    else:
+        unsafe_temp = common_directory / "temp-base"
+        assert unsafe_temp.is_relative_to(common_directory)
+    unsafe_temp.mkdir()
+
+    excluded = (
+        repository.root.resolve(),
+        repository.git_dir.resolve(),
+        common_directory,
+    )
+    before_worktree = _snapshot(linked)
+    before_git_dir = _tree_digest(repository.git_dir)
+    before_common_dir = _tree_digest(common_directory)
+
+    created_paths: list[Path] = []
+    real_temporary_directory = git_reader.tempfile.TemporaryDirectory
+
+    def spy_temporary_directory(*args: object, **kwargs: object) -> object:
+        context = real_temporary_directory(*args, **kwargs)  # type: ignore[arg-type]
+        created_paths.append(Path(context.name).resolve())  # type: ignore[attr-defined]
+        return context
+
+    monkeypatch.setattr(
+        git_reader.tempfile,
+        "TemporaryDirectory",
+        spy_temporary_directory,
+    )
+    monkeypatch.setenv("TMP", str(unsafe_temp))
+    monkeypatch.setenv("TEMP", str(unsafe_temp))
+    monkeypatch.setenv("TMPDIR", str(unsafe_temp))
+    monkeypatch.setattr(git_reader.tempfile, "gettempdir", lambda: str(unsafe_temp))
+
+    result = read_diff(repository, base, head)
+
+    assert b"+head" in result.patch
+    assert created_paths
+    for path in created_paths:
+        for metadata in excluded:
+            assert not path.is_relative_to(metadata)
+    assert _snapshot(linked) == before_worktree
+    assert _tree_digest(repository.git_dir) == before_git_dir
+    assert _tree_digest(common_directory) == before_common_dir
+
+
+def test_safe_temp_parent_fails_closed_when_no_safe_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    git_dir = tmp_path / "git"
+    git_dir.mkdir()
+    repository = Repository(root=root, git_dir=git_dir)
+
+    monkeypatch.setattr(
+        git_reader,
+        "_common_git_directory",
+        lambda _repository: tmp_path.resolve(),
+    )
+    monkeypatch.setattr(git_reader.tempfile, "gettempdir", lambda: str(root))
+
+    with pytest.raises(GitError, match="no temporary directory"):
+        git_reader._safe_temp_parent(repository)
 
 
 def test_empty_range_fails_explicitly_and_can_be_inspected(tmp_path: Path) -> None:
