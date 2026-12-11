@@ -461,6 +461,95 @@ def test_bom_with_conflicting_non_utf8_cookie_records_a_gap() -> None:
     assert "could not be decoded using its declared encoding" in gaps
 
 
+@pytest.mark.parametrize("root", ["src", "lib"])
+@pytest.mark.parametrize(
+    ("statement", "missing"),
+    [
+        ("from app.missing import run\n", "app.missing"),
+        ("from app.sub.missing import run\n", "app.sub.missing"),
+        ("import app.missing\n", "app.missing"),
+    ],
+)
+def test_missing_source_root_internal_import_records_a_gap(
+    root: str, statement: str, missing: str
+) -> None:
+    path = f"{root}/app/api.py"
+
+    result = partition_diff(
+        inventory=(path,),
+        changed_paths=[ChangedPath("M", path)],
+        patch_reader=_patch_reader({path: _patch_text(path)}),
+        source_reader=_source_reader({path: statement}),
+        limits=_limits(),
+    )
+
+    gaps = "\n".join(result.coverage_gaps)
+    assert path in gaps
+    assert missing in gaps
+    assert "unresolved Python import" in gaps
+    assert result.slices[0].contextFiles == []
+
+
+def test_existing_source_root_sibling_import_resolves() -> None:
+    inventory = ("src/app/api.py", "src/app/services.py")
+    sources = {
+        "src/app/api.py": "from app.services import run\n\n\ndef use():\n    return run()\n",
+        "src/app/services.py": "def run():\n    return 1\n",
+    }
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=[ChangedPath("M", "src/app/api.py")],
+        patch_reader=_patch_reader({"src/app/api.py": _patch_text("src/app/api.py")}),
+        source_reader=_source_reader(sources),
+        limits=_limits(),
+    )
+
+    assert "src/app/services.py" in _slice_for(result, "src/app/api.py").contextFiles
+    assert result.coverage_gaps == ()
+
+
+def test_context_budget_prioritizes_callers_over_changed_json_and_yaml() -> None:
+    inventory = (
+        "src/app/main.py",
+        "src/app/a.py",
+        "src/app/b.py",
+        "src/app/c.py",
+        "config/settings.yaml",
+        "data/options.json",
+    )
+    changed = [
+        ChangedPath("M", "src/app/main.py"),
+        ChangedPath("M", "config/settings.yaml"),
+        ChangedPath("M", "data/options.json"),
+    ]
+    patches = {entry.path: _patch_text(entry.path) for entry in changed}
+    sources = {
+        "src/app/main.py": (
+            "from src.app.a import one\nfrom src.app.b import two\nfrom src.app.c import three\n"
+        ),
+        "src/app/a.py": "def one():\n    return 1\n",
+        "src/app/b.py": "def two():\n    return 2\n",
+        "src/app/c.py": "def three():\n    return 3\n",
+    }
+
+    result = partition_diff(
+        inventory=inventory,
+        changed_paths=changed,
+        patch_reader=_patch_reader(patches),
+        source_reader=_source_reader(sources),
+        limits=_limits(context=2),
+    )
+
+    main_slice = _slice_for(result, "src/app/main.py")
+    assert set(main_slice.contextFiles) == {"src/app/a.py", "src/app/b.py"}
+    gaps = "\n".join(result.coverage_gaps)
+    assert "context scope limit" in gaps
+    assert "config/settings.yaml" in gaps
+    assert "data/options.json" in gaps
+    assert "One-hop callers/callees are attached before changed schema/config files" in gaps
+
+
 def test_diff_records_unsupported_language_and_unresolved_python_edge_gaps() -> None:
     inventory = ("web/app.ts", "src/pkg/main.py")
     changed = [
@@ -667,7 +756,9 @@ def test_diff_context_limit_is_enforced_and_reported() -> None:
 
     assert len(result.slices) == 1
     assert len(result.slices[0].contextFiles) == 2
-    assert "context scope limit" in "\n".join(result.coverage_gaps)
+    gaps = "\n".join(result.coverage_gaps)
+    assert "context scope limit" in gaps
+    assert "src/app/c.py" in gaps
 
 
 def test_diff_preserves_spaces_and_unicode_in_paths_and_patches() -> None:

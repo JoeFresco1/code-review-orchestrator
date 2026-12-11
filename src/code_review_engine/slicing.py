@@ -27,10 +27,12 @@ Python reference coverage
 One-hop callers and callees are static import edges between reviewable Python
 files (module imports and ``from`` imports, including relative imports).
 Imports are matched exactly and, for normal package imports, below conventional
-``src/`` and ``lib/`` source roots.  The graph is one hop only.  Dynamic
-imports, runtime dispatch, modules without source text, syntax errors,
-ambiguous module names, and unsupported languages are reported as coverage
-gaps rather than treated as "no dependencies".  Source text containing
+``src/`` and ``lib/`` source roots.  An unresolved import whose top-level
+package exists below one of those roots is reported as an internal-import gap,
+not as an external dependency.  The graph is one hop only.  Dynamic imports,
+runtime dispatch, modules without source text, syntax errors, ambiguous module
+names, and unsupported languages are reported as coverage gaps rather than
+treated as "no dependencies".  Source text containing
 surrogate escapes from non-UTF-8 bytes is reconstructed and decoded using its
 PEP 263 coding cookie (or UTF-8 BOM) when possible; a leading BOM is tolerated.
 Undecodable or unparseable source is recorded as a gap, never as an invented
@@ -60,6 +62,8 @@ SC-009 conformance for that slice.
 Context files cannot be split without duplicating targets, so a slice whose
 desired context exceeds ``max_context_files`` is truncated deterministically and
 the dropped count plus a bounded sample is recorded in ``coverage_gaps``.
+Immediate callers/callees are attached before changed schema/config files so a
+tight context budget does not hide FR-002 references behind generic JSON/YAML.
 Manifests are computed by the repository's deterministic surface profiler; no
 model participates in slicing.
 """
@@ -867,11 +871,15 @@ def _relative_base(module: _PyModule, level: int) -> str | None:
     return ".".join(package[:index])
 
 
-def _internal_top_level(dotted: str, top_levels: set[str]) -> bool:
+def _internal_top_level(
+    dotted: str,
+    top_levels: set[str],
+    source_root_top_levels: set[str],
+) -> bool:
     top = dotted.split(".", 1)[0]
     if top in sys.stdlib_module_names:
         return False
-    return top in top_levels
+    return top in top_levels or top in source_root_top_levels
 
 
 @dataclass(slots=True)
@@ -982,6 +990,13 @@ def _build_python_index(
     unavailable: list[str] = []
     parse_failures: list[str] = []
     top_levels = {path.split("/", 1)[0].lower() for path in inventory if _is_python(path)}
+    source_root_top_levels: set[str] = set()
+    for path in inventory:
+        if not _is_python(path):
+            continue
+        root_name = _source_root_module_name(path)
+        if root_name is not None:
+            source_root_top_levels.add(root_name.split(".", 1)[0])
 
     for path in inventory:
         if not _is_python(path):
@@ -1033,7 +1048,16 @@ def _build_python_index(
     for path, module in modules.items():
         destinations: set[str] = set()
         for spec in module.imports:
-            destinations.update(_resolve_import(spec, module, resolver, top_levels, gaps))
+            destinations.update(
+                _resolve_import(
+                    spec,
+                    module,
+                    resolver,
+                    top_levels,
+                    source_root_top_levels,
+                    gaps,
+                )
+            )
         destinations.discard(path)
         edges[path] = destinations
 
@@ -1065,6 +1089,7 @@ def _resolve_import(
     module: _PyModule,
     resolver: _PythonResolver,
     top_levels: set[str],
+    source_root_top_levels: set[str],
     gaps: set[str],
 ) -> set[str]:
     if not spec.is_from:
@@ -1086,7 +1111,7 @@ def _resolve_import(
         if shadow:
             resolver.record_shadow(spec.module, module.path, shadow, stdlib=False)
             return set()
-        if _internal_top_level(spec.module, top_levels):
+        if _internal_top_level(spec.module, top_levels, source_root_top_levels):
             gaps.add(f"unresolved Python import in {module.path}: {spec.module}")
         return set()
 
@@ -1153,7 +1178,7 @@ def _resolve_import(
         if shadow:
             resolver.record_shadow(candidate, module.path, shadow, stdlib=False)
             return set()
-    if _internal_top_level(target, top_levels):
+    if _internal_top_level(target, top_levels, source_root_top_levels):
         gaps.add(f"unresolved Python import in {module.path}: {target}")
     return set()
 
@@ -1349,7 +1374,10 @@ def _context_for_slice(
     touched = [path for path in touched_config if path not in target_set and path in reviewable]
     touched_sorted = sorted(set(touched), key=_path_key)
     reference_sorted = sorted(references, key=_path_key)
-    desired = list(dict.fromkeys([*touched_sorted, *reference_sorted]))
+    # FR-002 explicitly requires immediate callers/callees.  Keep them ahead
+    # of generic changed schema/config files when the context budget is tight;
+    # dropped files are still reported in the coverage gap below.
+    desired = list(dict.fromkeys([*reference_sorted, *touched_sorted]))
 
     if len(desired) <= limits.max_context_files:
         return tuple(desired), ()
@@ -1359,7 +1387,8 @@ def _context_for_slice(
     gap = (
         f"context scope limit (maxContextFiles={limits.max_context_files}) dropped "
         f"{len(dropped)} context file(s) for {slice_id}: "
-        f"{', '.join(dropped[:_MAX_GAP_SAMPLE])}"
+        f"{', '.join(dropped[:_MAX_GAP_SAMPLE])}. One-hop callers/callees are "
+        "attached before changed schema/config files."
     )
     return tuple(kept), (gap,)
 
