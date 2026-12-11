@@ -18,6 +18,7 @@ from code_review_engine.provider import (
     OpenAICompatibleProvider,
     ProviderConfigurationError,
     ProviderHTTPError,
+    ProviderMalformedOutput,
     ProviderRedirectError,
     ProviderResponseError,
     ProviderTimeout,
@@ -357,7 +358,7 @@ def test_invalid_structured_content_is_rejected() -> None:
 
     provider = make_provider(handler)
 
-    with pytest.raises(ProviderResponseError, match="structured response content") as info:
+    with pytest.raises(ProviderMalformedOutput, match="structured response content") as info:
         run(
             provider.complete(
                 [ChatMessage("user", "Review")],
@@ -365,8 +366,49 @@ def test_invalid_structured_content_is_rejected() -> None:
             )
         )
 
+    assert isinstance(info.value, ProviderResponseError)
     assert raw_secret not in str(info.value)
     assert info.value.__cause__ is None
+    assert info.value.__context__ is None
+
+
+def test_empty_structured_assistant_output_is_malformed_model_output() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=completion_document(content=None),
+            request=request,
+        )
+
+    provider = make_provider(handler)
+
+    with pytest.raises(ProviderMalformedOutput, match="missing assistant content") as info:
+        run(
+            provider.complete(
+                [ChatMessage("user", "Review")],
+                response_schema={"type": "object"},
+            )
+        )
+
+    assert info.value.__cause__ is None
+    assert info.value.__context__ is None
+
+
+def test_malformed_transport_envelope_is_not_malformed_model_output() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"not-json", request=request)
+
+    provider = make_provider(handler)
+
+    with pytest.raises(ProviderResponseError, match="not valid JSON") as info:
+        run(
+            provider.complete(
+                [ChatMessage("user", "Review")],
+                response_schema={"type": "object"},
+            )
+        )
+
+    assert not isinstance(info.value, ProviderMalformedOutput)
     assert info.value.__context__ is None
 
 

@@ -101,6 +101,15 @@ class ProviderResponseError(ProviderError):
     """The provider response was malformed or exceeded the configured limit."""
 
 
+class ProviderMalformedOutput(ProviderResponseError):
+    """The assistant produced malformed structured content.
+
+    This is a model-output failure, not a transport or envelope failure.  The
+    control plane may retry it exactly once under FR-022; other provider errors
+    must not be retried.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class ChatMessage:
     """One request message in OpenAI chat-completions wire format."""
@@ -300,6 +309,9 @@ class OpenAICompatibleProvider:
             ProviderTransportError: The network request failed.
             ProviderRedirectError: The provider returned a redirect.
             ProviderHTTPError: The provider returned a non-success status.
+            ProviderMalformedOutput: The assistant's structured content was
+                missing or not valid JSON. This is a retryable model-output
+                failure, unlike transport, HTTP, or envelope failures.
             ProviderResponseError: The response body was malformed or too large.
         """
         body = self._build_request_body(
@@ -499,7 +511,7 @@ def _parse_completion(body: bytes, *, structured: bool) -> CompletionResult:
     if structured:
         if content is None:
             if not tool_calls:
-                raise ProviderResponseError(
+                raise ProviderMalformedOutput(
                     "structured response is missing assistant content and tool calls"
                 )
         else:
@@ -509,7 +521,7 @@ def _parse_completion(body: bytes, *, structured: bool) -> CompletionResult:
             except json.JSONDecodeError:
                 pass
             if structured_content is _MISSING:
-                raise ProviderResponseError(
+                raise ProviderMalformedOutput(
                     "structured response content is not valid JSON"
                 ) from None
 
@@ -748,6 +760,7 @@ __all__ = [
     "ProviderConfigurationError",
     "ProviderError",
     "ProviderHTTPError",
+    "ProviderMalformedOutput",
     "ProviderRedirectError",
     "ProviderResponseError",
     "ProviderTimeout",
